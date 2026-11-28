@@ -2133,11 +2133,69 @@ drawn by hand.
   compares the shipped icon with its data written out spaced by hand. The brief
   for the rail mark carried `pen-tool` path data that is not what Lucide
   publishes: fetch the file rather than trusting a brief.
+- **Several nodes are chosen on the picked path, and a choice is never one.**
+  `PathTool::chosen` is a sorted list of node indices on `pick.path`, holding
+  two or more or nothing; one chosen node is `pick.node`, as it always was, so
+  every single-node rule (handles, Corner, Smooth) has one reading. `choose` is
+  the one writer that fills it, `repick` is how the pick moves and empties it,
+  and `set` empties it too, because an edit that adds or removes a node
+  renumbers them; an edit that only moves nodes goes through `set_keeping`.
+  The design is `docs/superpowers/specs/2026-11-28-path-points-design.md`.
+  - **A node press settles the choice at the press and the tap at the
+    release.** Plain on an unchosen node picks it alone. On one of several it
+    carries all of them and only a tap narrows to that one. Ctrl adds an
+    unchosen node at once and takes a chosen one out on a tap. Every press
+    that carries a choice moves nothing inside the tap slop (`OnTap::Keep` is
+    the Ctrl press that added), or the click that builds a choice would nudge
+    the whole of it once a point.
+  - **Ctrl in Draw is still "edit for this press"**, so `press_adding` is the
+    one Ctrl door in both modes. A Ctrl tap on a second node used to move the
+    pick and now adds to it.
+  - **The Select tool chooses points where the active layer is a vector layer,
+    decided once at the press** (`Editor::selects_points`,
+    `selection_draft_points`). The gesture is the selection draft unchanged; at
+    the finish `SelectionDraft::closed_ring_into`, the ring `finish` fills and
+    not the preview's (a polygon's preview runs out to the pointer), is tested
+    as geometry by `pathedit::ring_contains` (nonzero winding) and the pixel
+    selection is not touched. Geometry rather
+    than the rasterised mask because a point may lie off the canvas. A plain
+    sweep takes the line with the most points inside, the picked one on a tie;
+    Add, Subtract and Intersect work on the picked path.
+  - **The Transform tool's box is the Path tool's hold, `Held::Box`.**
+    `App::transform_press` asks `Editor::path_box_press` first, which answers
+    false whenever a float is up, and sets `Interaction::Pathing`, so the move
+    and the release are the Path tool's and there is no second route. The box
+    is `umber_core::Transform::over` the targets' bounds: the chosen nodes, or
+    every node of a path picked with none chosen, and never a single node.
+    Every move is `box_at` from the box as pressed, so a gesture is one map and
+    one undo entry, and the next box is the upright one round where the nodes
+    landed. **No press on the box does anything inside the tap slop**, and a
+    scale is by how far the pointer went from the press: `Transform::drag`
+    puts the handle under the pointer, so a click a few pixels off a handle
+    scaled every chosen point. A review found that; the test that should have
+    pressed exactly on the handle, and did.
+  - **The box is padded to four hit radii a side** (`least_box_side`), read off
+    the same `Ground` by the painter and the press. Points on one line made a
+    box a pixel thin, where a press in the middle landed on an edge handle and
+    scaled what it meant to move. A test found that.
+  - **Path, Select and Transform keep the pick between them and no other tool
+    does** (`keeps_path_pick`, exhaustive over `Tool`). `path_tool_marks` draws
+    the pick with any of the three in hand and the box only with Transform, and
+    the box is measured in the rebuild, never on a still frame. Delete and
+    Escape reach the choice from the other two through
+    `Editor::path_key_elsewhere`: Delete wants points chosen, Escape only a
+    pick. A settle that lands a draft lets go whatever the tool, because the
+    landing may renumber the picked path's nodes.
+  - **Past the mark cap the chosen nodes are still marked**, up to the cap, a
+    single `pick.node` included, and are still not hittable. A sweep, the Transform tool and Delete all work
+    there.
 - **What nobody has looked at.** The marks over real artwork (their colours and
   weights are reasoned and measured, not seen), the feel of the 8-point hit
-  radius, the pen path, and the icon sheet for `pen-tool`.
+  radius, the pen path, the icon sheet for `pen-tool`, and the points' box in a
+  running window.
 - **Knowingly left.** Freehand drawing fitted to a curve (it belongs with
-  tracing), rectangle and ellipse path shapes, selecting several nodes or paths,
+  tracing), rectangle and ellipse path shapes, a choice across several paths,
+  flip buttons on the points' box, Corner and Smooth over a whole choice,
   snapping and nudging, and editing a layer that is not the active one. Cancel on
   a close prompt leaves the draft landed on a layer. The update-install exit
   (`update::Exit::Quit` and `Restart`) discards unsaved work without a prompt, a

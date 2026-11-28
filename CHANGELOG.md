@@ -12,6 +12,44 @@ version here must match `workspace.package.version` in `Cargo.toml`; the test
 `the_changelog_describes_this_version` fails the build if it does not, so a
 release cannot be cut without notes.
 
+## 0.1.10
+
+Choose several points of a path and work on them together.
+
+### New
+
+- **Ctrl-click chooses more than one point.** With the Path tool, Ctrl-click
+  the points of a picked path to add them to the choice, and Ctrl-click one
+  again to drop it. Chosen points are drawn filled.
+- **Drag one and they all move.** Delete removes every chosen point in one
+  step, and Escape lets go of them.
+- **The Select tool chooses points on a vector layer.** Sweep a rectangle, an
+  ellipse, a lasso or a polygon over a path and the points inside are chosen.
+  Shift adds, Ctrl takes away, both keeps only what is inside. A selection you
+  already had is left alone. On any other layer the tool selects as it always
+  has.
+- **The Transform tool works on the chosen points.** Press `T` and a box
+  appears round them. Drag inside to move, a handle to scale, and outside to
+  turn. Hold Shift on a corner to keep the proportions. With a path picked and
+  no point chosen, the box is round the whole path. Each drag is one step to
+  undo.
+- **It works on long traced paths too.** Where a path has too many points to
+  show them all, a sweep still chooses them, and the chosen ones are shown.
+
+### Changed
+
+- **The pick stays with you between the Path, Select and Transform tools.**
+  Any other tool lets go of it.
+- **Ctrl-click on a second point now adds it** where it used to move the pick
+  to that point. A plain click in Edit still picks one point.
+
+### Not yet
+
+- The points have to be on one path. A sweep over several paths takes the one
+  with the most points inside.
+- Where a path has too many points to show, you cannot click a single point.
+  Zoom in, or sweep.
+
 ## 0.1.9
 
 Smooth a path after you have made it.
