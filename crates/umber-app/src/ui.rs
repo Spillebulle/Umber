@@ -929,8 +929,10 @@ pub(crate) fn path_marks(ed: &Editor, view: Rect, out: &mut Vec<PathMark>) -> us
                 // how points are chosen on a path this long and a choice
                 // nobody can see is one nobody can trust. They are not
                 // hittable: the hit test reads the gate above.
+                // One chosen point is `pick.node` and not in `chosen`, and it
+                // is marked too: Delete acts on it.
                 let mut marked = 0;
-                for &i in tool.chosen() {
+                for i in tool.chosen().iter().copied().chain(pick.node) {
                     walked += 1;
                     let Some(node) = path.nodes.get(i) else {
                         continue;
@@ -3769,6 +3771,9 @@ const PATH_HINT_EDIT_PICKED: &str = "Drag a point or a handle. Click the line to
 const PATH_HINT_EDIT: &str = "Click a path to pick it up.";
 const PATH_HINT_SEVERAL: &str = "Drag a point to move them all. Ctrl-click adds or drops a point. \
      Delete removes them, and the Transform tool scales and turns them.";
+/// One point chosen by a sweep on a path with too many points to show.
+const PATH_HINT_ONE_UNSEEN: &str = "One point is chosen. Delete removes it. Sweep the Select \
+     tool over more to move, scale or turn them together.";
 /// The Select tool's second line over a vector layer, where its shape chooses
 /// points and the feather has nothing to soften.
 const SELECT_POINTS_HINT: &str = "On a vector layer the shape chooses points of a path. Delete \
@@ -3787,7 +3792,9 @@ const PATH_SMOOTHING_TIP: &str = "Fit the path again with fewer points. Higher f
 /// Every sentence the strip draws that is not one of [`path_hint`]'s refusals,
 /// for the guard that reads them all.
 #[cfg(test)]
-const PATH_STRIP_SENTENCES: [&str; 13] = [
+const PATH_STRIP_SENTENCES: [&str; 15] = [
+    PATH_HINT_SEVERAL,
+    PATH_HINT_ONE_UNSEEN,
     PATH_SMOOTHING_TIP,
     PATH_HINT_ZOOM,
     PATH_HINT_DRAFT,
@@ -3828,6 +3835,9 @@ pub(crate) fn path_hint(ed: &Editor) -> &'static str {
     // long to mark, and what can be done with them is the next thing to say.
     if !ed.path_tool.chosen().is_empty() {
         return PATH_HINT_SEVERAL;
+    }
+    if ed.path_tool.has_points() && !ed.path_nodes_shown() {
+        return PATH_HINT_ONE_UNSEEN;
     }
     if picked && !ed.path_nodes_shown() {
         return PATH_HINT_ZOOM;
@@ -9556,6 +9566,24 @@ mod tests {
             super::PATH_HINT_SEVERAL,
             "what can be done with them, not an instruction to zoom"
         );
+    }
+
+    #[test]
+    fn one_point_swept_on_a_path_too_long_to_mark_is_marked_and_named() {
+        // Delete acts on it, so it has to be on screen.
+        let mut ed = picked_path(row_of_corners(3000, 0.1));
+        assert!(!ed.path_nodes_shown(), "the fixture needs too many nodes");
+        let ring = [
+            glam::Vec2::new(10.05, 90.0),
+            glam::Vec2::new(10.15, 90.0),
+            glam::Vec2::new(10.15, 110.0),
+            glam::Vec2::new(10.05, 110.0),
+        ];
+        ed.choose_points_within(&ring, umber_core::SelectionOp::Replace);
+        assert!(ed.path_tool.chosen().is_empty(), "the fixture takes one");
+        assert!(ed.path_tool.has_points());
+        assert_eq!(marks_counted(&ed), (1, 0, 0));
+        assert_eq!(super::path_hint(&ed), super::PATH_HINT_ONE_UNSEEN);
     }
 
     /// What `path_tool_marks` hands egui with `tool` in hand.

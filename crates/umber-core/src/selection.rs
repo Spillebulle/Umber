@@ -1933,6 +1933,23 @@ impl SelectionDraft {
         }
     }
 
+    /// The ring [`SelectionDraft::finish`] fills, as geometry.
+    ///
+    /// [`SelectionDraft::outline_into`] is the preview, and for a polygon the
+    /// preview carries the rubber band out to the pointer, which the finished
+    /// shape does not: a polygon closed with Enter is its clicked points,
+    /// wherever the pointer happens to be resting. Anything that asks what
+    /// the finished shape encloses wants this one.
+    pub fn closed_ring_into(&self, out: &mut Vec<Vec2>) {
+        self.outline_into(out);
+        match self.mode {
+            SelectionMode::Polygon => {
+                out.pop();
+            }
+            SelectionMode::Rectangle | SelectionMode::Ellipse | SelectionMode::Lasso => {}
+        }
+    }
+
     /// Turn the draft into a selection, or `None` if it encloses nothing.
     ///
     /// The shape is rasterised sharp and then softened, never rasterised soft:
@@ -2346,6 +2363,33 @@ mod tests {
         assert!(draft.press(vec2(11.0, 12.0), 4.0));
         let s = draft.finish(DOC).expect("a triangle");
         assert_eq!(s.coverage_at(25, 15), 255);
+    }
+
+    #[test]
+    fn the_closed_ring_of_a_polygon_leaves_the_rubber_band_out() {
+        // Three clicks and the pointer resting far away, as it is when the
+        // shape is closed with Enter. The preview runs out to the pointer;
+        // the shape that is filled does not.
+        let mut draft = SelectionDraft::new(SelectionMode::Polygon, vec2(10.0, 10.0));
+        assert!(!draft.press(vec2(30.0, 10.0), 4.0));
+        assert!(!draft.press(vec2(30.0, 30.0), 4.0));
+        draft.moved(vec2(200.0, 200.0), STEP);
+        let (mut preview, mut ring) = (Vec::new(), Vec::new());
+        draft.outline_into(&mut preview);
+        draft.closed_ring_into(&mut ring);
+        assert_eq!(preview.len(), 4, "the fixture needs the rubber band");
+        assert_eq!(
+            ring,
+            [vec2(10.0, 10.0), vec2(30.0, 10.0), vec2(30.0, 30.0)],
+            "the clicked points and nothing else"
+        );
+
+        // A rectangle's preview is already the shape it fills.
+        let mut rect = SelectionDraft::new(SelectionMode::Rectangle, vec2(10.0, 10.0));
+        rect.moved(vec2(40.0, 30.0), STEP);
+        rect.outline_into(&mut preview);
+        rect.closed_ring_into(&mut ring);
+        assert_eq!(ring, preview);
     }
 
     #[test]

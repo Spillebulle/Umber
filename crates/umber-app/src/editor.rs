@@ -2654,6 +2654,12 @@ impl Editor {
     fn settle_path_tool_keeping(&mut self, keep: bool) -> Option<Notice> {
         self.follow_path_ground();
         let commit = self.path_tool.settle();
+        // A draft that lands may land over the picked path, turned round and
+        // longer, and the pick and the choice would then name other nodes.
+        let keep = match commit {
+            crate::pathtool::Commit::Nothing => keep,
+            crate::pathtool::Commit::Land { .. } | crate::pathtool::Commit::Set(_) => false,
+        };
         self.carry_out(commit);
         let mut notice = None;
         if self.path_tool.draft().is_some() {
@@ -3793,11 +3799,12 @@ impl Editor {
         self.interaction = Interaction::Idle;
         if std::mem::take(&mut self.selection_draft_points) {
             // Over a vector layer the shape chooses points, and the pixel
-            // selection stands exactly as it was. The outline is the one the
-            // preview drew, tested as geometry: a point may lie off the
-            // canvas, where a rasterised mask has nothing to say.
+            // selection stands exactly as it was. The ring is the one a
+            // pixel selection would have filled, tested as geometry: a point
+            // may lie off the canvas, where a rasterised mask has nothing to
+            // say.
             let mut ring = Vec::new();
-            draft.outline_into(&mut ring);
+            draft.closed_ring_into(&mut ring);
             self.choose_points_within(&ring, draft.op());
             return;
         }
@@ -8205,6 +8212,31 @@ mod tests {
             nodes,
             ink: None,
         }])
+    }
+
+    #[test]
+    fn a_draft_landed_by_a_change_of_tool_lets_go_of_the_pick() {
+        // A draft and a pick up at once, then the Select tool, which keeps a
+        // pick. The draft lands on the way, and a landing may renumber the
+        // nodes of the path it lands over, so the pick does not survive it.
+        let mut ed = with_paths(vec![line(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0))]);
+        ed.follow_path_ground();
+        path_tap(&mut ed, Vec2::new(300.0, 300.0));
+        path_tap(&mut ed, Vec2::new(350.0, 300.0));
+        path_ctrl_tap(&mut ed, Vec2::new(50.0, 0.0));
+        assert!(ed.path_tool.pick().is_some(), "the fixture picks the line");
+        assert!(ed.path_tool.draft().is_some(), "and has a draft up");
+
+        ed.set_tool(Tool::Select);
+        assert!(ed.path_tool.draft().is_none(), "the draft landed");
+        assert_eq!(ed.path_tool.pick(), None);
+
+        // With no draft to land the pick is kept, which is the rule.
+        ed.set_tool(Tool::Path);
+        path_ctrl_tap(&mut ed, Vec2::new(50.0, 0.0));
+        assert!(ed.path_tool.pick().is_some());
+        ed.set_tool(Tool::Select);
+        assert!(ed.path_tool.pick().is_some(), "nothing landed, so it stays");
     }
 
     /// Drag the Select tool's rectangle from `a` to `b`.

@@ -119,6 +119,9 @@ enum OnTap {
     Only,
     /// A Ctrl press on a chosen node: it leaves the choice.
     Leave,
+    /// A Ctrl press that added a node: the choice stays as the press made
+    /// it, and like the two above nothing moves inside the tap slop.
+    Keep,
 }
 
 /// What a held press is doing.
@@ -700,7 +703,11 @@ impl PathTool {
                                 set.insert(slot, n);
                             }
                             self.choose(set);
-                            (self.choice(), OnTap::Nothing)
+                            // The press has already added it. The slop
+                            // still holds, or the click that builds a
+                            // choice would nudge the whole of it by the
+                            // hand's wobble, once a point.
+                            (self.choice(), OnTap::Keep)
                         }
                         (true, true) => (self.choice(), OnTap::Leave),
                     };
@@ -954,7 +961,7 @@ impl PathTool {
                 ..
             } if on_tap != OnTap::Nothing && at.distance(press) <= tap => {
                 match on_tap {
-                    OnTap::Nothing => {}
+                    OnTap::Nothing | OnTap::Keep => {}
                     OnTap::Only => self.repick(Some(Pick {
                         path,
                         node: Some(node),
@@ -1500,10 +1507,16 @@ fn least_box_side(reach: Reach) -> f32 {
 /// `origin`, the box as it was pressed, so a drag back to the press is the box
 /// it began as and commits nothing.
 ///
-/// **A press outside the box turns nothing until it has left the tap slop**,
-/// and `turning` latches once it has, so a turn carried back through the slop
-/// goes on being a turn. Outside is the whole canvas, and a stray click there
-/// must not nudge every chosen node by a fraction of a degree.
+/// **No press does anything until it has left the tap slop**, and `turning`
+/// latches once it has, so a drag carried back through the slop goes on being
+/// a drag. A click must not nudge every chosen node: outside the box is the
+/// whole canvas, and a handle is taken hold of from anywhere within the hit
+/// radius, so a click is rarely exactly on it.
+///
+/// **A scale is by how far the pointer went, not to where it is.**
+/// `Transform::drag` puts the handle under the point it is given, which for a
+/// press a few pixels off the handle is a jump of those pixels at the first
+/// move. The point is carried back by the offset the press had.
 fn box_at(
     origin: Transform,
     handle: Handle,
@@ -1513,17 +1526,16 @@ fn box_at(
     turning: &mut bool,
     uniform: bool,
 ) -> Transform {
-    match handle {
-        Handle::Rotate => {
-            if !*turning && at.distance(press) <= tap {
-                return origin;
-            }
-            *turning = true;
-        }
-        Handle::Move | Handle::Scale { .. } => {}
+    if !*turning && at.distance(press) <= tap {
+        return origin;
     }
+    *turning = true;
+    let to = match handle {
+        Handle::Scale { .. } => at + (origin.handle_at(handle) - press),
+        Handle::Move | Handle::Rotate => at,
+    };
     let mut xf = origin;
-    xf.drag(handle, press, at, uniform);
+    xf.drag(handle, press, to, uniform);
     xf
 }
 
@@ -1583,7 +1595,7 @@ fn shape_into(held: &Held, at: Vec2, alone: bool, out: &mut Path) {
             // clearly a drag, or the tap would nudge every chosen node.
             let by = match on_tap {
                 OnTap::Nothing => at - *press,
-                OnTap::Only | OnTap::Leave => {
+                OnTap::Only | OnTap::Leave | OnTap::Keep => {
                     if at.distance(*press) > *tap {
                         at - *press
                     } else {
@@ -3363,6 +3375,79 @@ mod tests {
         t.moved(v(170.0, 90.0), false);
         t.moved(v(100.0, 0.0), false);
         assert_eq!(t.release(v(100.0, 0.0), on(&rec)), Commit::Nothing);
+    }
+
+    #[test]
+    fn a_click_on_the_box_changes_nothing_wherever_it_lands() {
+        let rec = two_lines();
+        let whole_lower_line = || {
+            let mut t = PathTool::default();
+            t.choose_within(|at| at.y > 50.0, SelectionOp::Replace, on(&rec));
+            t.choose_within(|_| true, SelectionOp::Subtract, on(&rec));
+            t
+        };
+        // Near the right-hand edge handle but not on it, which is what a real
+        // click is; inside the box; and outside it. With and without a wobble
+        // inside the tap slop.
+        for press in [v(103.0, 101.0), v(50.0, 100.0), v(300.0, 300.0)] {
+            for wobble in [v(0.0, 0.0), v(2.0, -1.0)] {
+                let mut t = whole_lower_line();
+                assert!(t.press_box(press, on(&rec)));
+                t.moved(press + wobble, false);
+                assert_eq!(
+                    t.release(press + wobble, on(&rec)),
+                    Commit::Nothing,
+                    "a click at {press:?} moved the points"
+                );
+            }
+        }
+
+        // And a drag begun off the handle scales by how far it went, not to
+        // where the pointer is: 3 px off at the press is not 3 px of scale.
+        let mut t = whole_lower_line();
+        assert!(t.press_box(v(103.0, 100.0), on(&rec)));
+        t.moved(v(203.0, 100.0), false);
+        let after = set_of(t.release(v(203.0, 100.0), on(&rec)));
+        for (got, want) in
+            xs(&after.paths()[1])
+                .iter()
+                .zip([(0.0, 100.0), (100.0, 100.0), (200.0, 100.0)])
+        {
+            assert!(
+                (got.0 - want.0).abs() < 1e-3 && (got.1 - want.1).abs() < 1e-3,
+                "{got:?} is not {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ctrl_click_that_wobbles_adds_the_point_and_moves_nothing() {
+        let rec = two_lines();
+        let mut t = choosing(&rec, &[1, 3]);
+        t.press_adding(v(100.0, 0.0), on(&rec));
+        t.moved(v(102.0, 1.0), false);
+        assert_eq!(
+            t.release(v(102.0, 1.0), on(&rec)),
+            Commit::Nothing,
+            "the click that builds a choice nudged it"
+        );
+        assert_eq!(t.chosen(), [1, 2, 3]);
+
+        // Past the slop it is a drag, and it carries the one just added.
+        let mut t = choosing(&rec, &[1, 3]);
+        t.press_adding(v(100.0, 0.0), on(&rec));
+        t.moved(v(100.0, 20.0), false);
+        let after = set_of(t.release(v(100.0, 20.0), on(&rec)));
+        assert_eq!(
+            xs(&after.paths()[0]),
+            [
+                (0.0, 0.0),
+                (50.0, 20.0),
+                (100.0, 20.0),
+                (150.0, 20.0),
+                (200.0, 0.0)
+            ]
+        );
     }
 
     #[test]
