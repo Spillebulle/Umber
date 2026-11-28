@@ -2172,8 +2172,8 @@ drawn by hand.
     landed. **No press on the box does anything inside the tap slop**, and a
     scale is by how far the pointer went from the press: `Transform::drag`
     puts the handle under the pointer, so a click a few pixels off a handle
-    scaled every chosen point. A review found that; the test that should have
-    pressed exactly on the handle, and did.
+    scaled every chosen point. A review found that: the test pressed exactly on the
+    handle, where the two readings agree.
   - **The box is padded to four hit radii a side** (`least_box_side`), read off
     the same `Ground` by the painter and the press. Points on one line made a
     box a pixel thin, where a press in the middle landed on an edge handle and
