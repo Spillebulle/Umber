@@ -386,7 +386,8 @@ impl PathTool {
         }
         let (_, path) = self.picked(ground)?;
         let nodes = self.targets(path)?;
-        Some(Transform::over(pathedit::bounds_of(path, &nodes)?))
+        let least = least_box_side(ground.reach);
+        Some(Transform::over(pathedit::bounds_of(path, &nodes, least)?))
     }
 
     /// The path being dragged, as it would be if released now.
@@ -767,7 +768,7 @@ impl PathTool {
         let Some(nodes) = self.targets(path) else {
             return false;
         };
-        let Some(bounds) = pathedit::bounds_of(path, &nodes) else {
+        let Some(bounds) = pathedit::bounds_of(path, &nodes, least_box_side(ground.reach)) else {
             return false;
         };
         let origin = Transform::over(bounds);
@@ -1481,6 +1482,18 @@ impl PathTool {
             replaces: draft.continues,
         }
     }
+}
+
+/// The least side of the box round chosen points, in document pixels: four
+/// hit radii, so a corner handle, an edge handle and the inside each have
+/// somewhere of their own to be pressed however the points lie. Points on one
+/// line would otherwise make a box that is all handle, where a press meant
+/// to move them scales them instead.
+///
+/// From the reach, so the box drawn and the box pressed are padded alike at
+/// any zoom: both read it off the same [`Ground`].
+fn least_box_side(reach: Reach) -> f32 {
+    reach.hit * 4.0
 }
 
 /// Where a drag of the box's `handle` from `press` to `at` has it, always from
@@ -2932,5 +2945,499 @@ mod tests {
         t.preview_smoothing(4.0, on(&rec));
         assert!(t.dragged().is_none());
         assert_eq!(t.commit_smoothing(on(&rec)), Commit::Nothing);
+    }
+
+    // --- several points -----------------------------------------------------
+
+    /// A line of five corners fifty apart along y = 0, and one of three along
+    /// y = 100.
+    fn two_lines() -> VectorObject {
+        VectorObject::Paths(vec![
+            open(
+                PathRole::Cut,
+                &[
+                    (0.0, 0.0),
+                    (50.0, 0.0),
+                    (100.0, 0.0),
+                    (150.0, 0.0),
+                    (200.0, 0.0),
+                ],
+                false,
+            ),
+            open(
+                PathRole::Cut,
+                &[(0.0, 100.0), (50.0, 100.0), (100.0, 100.0)],
+                false,
+            ),
+        ])
+    }
+
+    /// The Path tool in Edit with the first of `two_lines` picked and nodes
+    /// `nodes` of it chosen, by Ctrl taps, as an artist would.
+    fn choosing(rec: &VectorObject, nodes: &[usize]) -> PathTool {
+        let mut t = PathTool {
+            mode: PathMode::Edit,
+            ..PathTool::default()
+        };
+        t.press(v(25.0, 0.0), true, on(rec));
+        t.release(v(25.0, 0.0), on(rec));
+        assert_eq!(
+            t.pick(),
+            Some(Pick {
+                path: 0,
+                node: None
+            }),
+            "the fixture picks the line"
+        );
+        for &n in nodes {
+            let at = v(n as f32 * 50.0, 0.0);
+            t.press_adding(at, on(rec));
+            assert_eq!(t.release(at, on(rec)), Commit::Nothing);
+        }
+        t
+    }
+
+    fn xs(path: &Path) -> Vec<(f32, f32)> {
+        path.nodes.iter().map(|n| (n.at.x, n.at.y)).collect()
+    }
+
+    #[test]
+    fn ctrl_taps_build_a_choice_and_a_ctrl_tap_takes_a_point_out() {
+        let rec = two_lines();
+        let mut t = choosing(&rec, &[1]);
+        assert_eq!(
+            t.pick().and_then(|p| p.node),
+            Some(1),
+            "one is the node pick"
+        );
+        assert!(t.chosen().is_empty(), "and never a choice of one");
+
+        let mut t2 = choosing(&rec, &[1, 3, 2]);
+        assert_eq!(
+            t2.chosen(),
+            [1, 2, 3],
+            "sorted, whatever order they were clicked in"
+        );
+        assert_eq!(
+            t2.pick(),
+            Some(Pick {
+                path: 0,
+                node: None
+            })
+        );
+        assert!(t2.is_chosen(2) && !t2.is_chosen(0));
+        assert!(t2.has_points());
+
+        // A Ctrl tap on a chosen point takes it out.
+        t2.press_adding(v(150.0, 0.0), on(&rec));
+        t2.release(v(150.0, 0.0), on(&rec));
+        assert_eq!(t2.chosen(), [1, 2]);
+        t2.press_adding(v(50.0, 0.0), on(&rec));
+        t2.release(v(50.0, 0.0), on(&rec));
+        assert!(t2.chosen().is_empty());
+        assert_eq!(
+            t2.pick().and_then(|p| p.node),
+            Some(2),
+            "one left is the node pick"
+        );
+
+        // And the last one out leaves the path picked with no point.
+        t.press_adding(v(50.0, 0.0), on(&rec));
+        t.release(v(50.0, 0.0), on(&rec));
+        assert_eq!(
+            t.pick(),
+            Some(Pick {
+                path: 0,
+                node: None
+            })
+        );
+        assert!(!t.has_points());
+    }
+
+    #[test]
+    fn dragging_one_chosen_point_carries_all_of_them_and_no_other() {
+        let rec = two_lines();
+        let mut t = choosing(&rec, &[1, 3]);
+        t.press(v(50.0, 0.0), true, on(&rec));
+        t.moved(v(60.0, 20.0), false);
+        let shown = xs(t.dragged().expect("the drag is previewed"));
+        assert_eq!(
+            shown,
+            [
+                (0.0, 0.0),
+                (60.0, 20.0),
+                (100.0, 0.0),
+                (160.0, 20.0),
+                (200.0, 0.0)
+            ]
+        );
+        let after = set_of(t.release(v(60.0, 20.0), on(&rec)));
+        assert_eq!(
+            xs(&after.paths()[0]),
+            shown,
+            "the release is what was shown"
+        );
+        assert_eq!(
+            after.paths()[1],
+            rec.paths()[1],
+            "the other path is untouched"
+        );
+        t.applied(Ok(()));
+        assert_eq!(
+            t.chosen(),
+            [1, 3],
+            "a move renumbers nothing, so the choice stands"
+        );
+    }
+
+    #[test]
+    fn a_plain_tap_on_a_chosen_point_narrows_to_it_and_nudges_nothing() {
+        let rec = two_lines();
+        let mut t = choosing(&rec, &[1, 3]);
+        t.press(v(50.0, 0.0), true, on(&rec));
+        // A wobble inside the slop. Without the slop every chosen point would
+        // travel with it.
+        t.moved(v(52.0, 1.0), false);
+        assert_eq!(t.dragged(), Some(&rec.paths()[0]), "nothing moved");
+        assert_eq!(t.release(v(52.0, 1.0), on(&rec)), Commit::Nothing);
+        assert_eq!(
+            t.pick(),
+            Some(Pick {
+                path: 0,
+                node: Some(1)
+            })
+        );
+        assert!(t.chosen().is_empty());
+    }
+
+    #[test]
+    fn a_ctrl_drag_from_an_unchosen_point_joins_the_choice_and_carries_it() {
+        let rec = two_lines();
+        let mut t = choosing(&rec, &[1]);
+        t.press_adding(v(150.0, 0.0), on(&rec));
+        t.moved(v(150.0, 30.0), false);
+        let after = set_of(t.release(v(150.0, 30.0), on(&rec)));
+        assert_eq!(
+            xs(&after.paths()[0]),
+            [
+                (0.0, 0.0),
+                (50.0, 30.0),
+                (100.0, 0.0),
+                (150.0, 30.0),
+                (200.0, 0.0)
+            ]
+        );
+        assert_eq!(t.chosen(), [1, 3], "the dragged point stays in the choice");
+    }
+
+    #[test]
+    fn a_ctrl_drag_of_a_chosen_point_moves_them_and_takes_none_out() {
+        let rec = two_lines();
+        let mut t = choosing(&rec, &[1, 3]);
+        t.press_adding(v(150.0, 0.0), on(&rec));
+        t.moved(v(150.0, 40.0), false);
+        assert!(matches!(
+            t.release(v(150.0, 40.0), on(&rec)),
+            Commit::Set(_)
+        ));
+        assert_eq!(t.chosen(), [1, 3], "only a tap takes a point out");
+    }
+
+    #[test]
+    fn delete_takes_every_chosen_point_in_one_edit() {
+        let rec = two_lines();
+        let mut t = choosing(&rec, &[1, 3]);
+        let after = set_of(t.remove(on(&rec)));
+        assert_eq!(
+            xs(&after.paths()[0]),
+            [(0.0, 0.0), (100.0, 0.0), (200.0, 0.0)]
+        );
+        assert_eq!(after.paths().len(), 2);
+        assert_eq!(
+            t.pick(),
+            Some(Pick {
+                path: 0,
+                node: None
+            }),
+            "the path stays picked"
+        );
+        assert!(
+            t.chosen().is_empty(),
+            "the nodes were renumbered, so the choice goes"
+        );
+
+        // Four of five would leave one node, which is no path: it goes whole.
+        let mut t = choosing(&rec, &[0, 1, 2, 3]);
+        let after = set_of(t.remove(on(&rec)));
+        assert_eq!(after.paths().len(), 1);
+        assert_eq!(after.paths()[0], rec.paths()[1]);
+        assert_eq!(t.pick(), None);
+    }
+
+    #[test]
+    fn escape_drops_the_choice_before_the_path() {
+        let rec = two_lines();
+        let mut t = choosing(&rec, &[1, 3]);
+        assert!(t.abandon());
+        assert!(t.chosen().is_empty());
+        assert_eq!(
+            t.pick(),
+            Some(Pick {
+                path: 0,
+                node: None
+            })
+        );
+        assert!(t.abandon());
+        assert_eq!(t.pick(), None);
+        assert!(!t.abandon());
+    }
+
+    #[test]
+    fn a_refused_edit_puts_the_choice_back() {
+        let rec = two_lines();
+        let mut t = choosing(&rec, &[1, 3]);
+        assert!(matches!(t.remove(on(&rec)), Commit::Set(_)));
+        assert!(
+            t.chosen().is_empty(),
+            "the fixture asked for an edit that drops it"
+        );
+        t.applied(Err("No."));
+        assert_eq!(t.chosen(), [1, 3]);
+        assert_eq!(t.said(), Some("No."));
+
+        // And one the record itself refuses never let go of it.
+        let mut t = choosing(&rec, &[1, 3]);
+        t.press(v(50.0, 0.0), true, on(&rec));
+        let far = v(umber_core::vector::MAX_COORD * 4.0, 0.0);
+        t.moved(far, false);
+        assert_eq!(t.release(far, on(&rec)), Commit::Nothing);
+        assert_eq!(t.chosen(), [1, 3]);
+        assert_eq!(t.said(), Some(OUT_OF_BOUNDS));
+    }
+
+    #[test]
+    fn a_sweep_takes_the_line_with_the_most_points_inside() {
+        let rec = two_lines();
+        let mut t = PathTool::default();
+        // Three of the lower line, none of the upper.
+        t.choose_within(|at| at.y > 50.0, SelectionOp::Replace, on(&rec));
+        assert_eq!(
+            t.pick(),
+            Some(Pick {
+                path: 1,
+                node: None
+            })
+        );
+        assert_eq!(t.chosen(), [0, 1, 2]);
+
+        // Two on each: a tie goes to the line already picked.
+        t.choose_within(|at| at.x < 60.0, SelectionOp::Replace, on(&rec));
+        assert_eq!(t.pick().map(|p| p.path), Some(1));
+        assert_eq!(t.chosen(), [0, 1]);
+
+        // More on the other line moves the pick to it.
+        t.choose_within(
+            |at| at.y < 50.0 && at.x > 40.0,
+            SelectionOp::Replace,
+            on(&rec),
+        );
+        assert_eq!(t.pick().map(|p| p.path), Some(0));
+        assert_eq!(t.chosen(), [1, 2, 3, 4]);
+
+        // One point inside is the node pick, as a click would have made it.
+        t.choose_within(
+            |at| at.y < 50.0 && at.x > 190.0,
+            SelectionOp::Replace,
+            on(&rec),
+        );
+        assert_eq!(
+            t.pick(),
+            Some(Pick {
+                path: 0,
+                node: Some(4)
+            })
+        );
+        assert!(t.chosen().is_empty());
+
+        // And a sweep over nothing lets go, as a bare click with that tool does.
+        t.choose_within(|_| false, SelectionOp::Replace, on(&rec));
+        assert_eq!(t.pick(), None);
+    }
+
+    #[test]
+    fn a_sweep_adds_to_takes_from_and_narrows_the_choice_on_the_picked_line() {
+        let rec = two_lines();
+        let mut t = choosing(&rec, &[1, 2]);
+        // The lower line has points inside too, and is not what is picked.
+        t.choose_within(|at| at.x > 140.0 || at.y > 50.0, SelectionOp::Add, on(&rec));
+        assert_eq!(t.pick().map(|p| p.path), Some(0), "the pick does not move");
+        assert_eq!(t.chosen(), [1, 2, 3, 4]);
+        t.choose_within(|at| at.x < 60.0, SelectionOp::Subtract, on(&rec));
+        assert_eq!(t.chosen(), [2, 3, 4]);
+        t.choose_within(|at| at.x < 160.0, SelectionOp::Intersect, on(&rec));
+        assert_eq!(t.chosen(), [2, 3]);
+        t.choose_within(|_| true, SelectionOp::Subtract, on(&rec));
+        assert!(!t.has_points());
+        assert_eq!(t.pick().map(|p| p.path), Some(0), "the path stays picked");
+
+        // With nothing picked, Add is a plain sweep and the other two do nothing.
+        let mut t = PathTool::default();
+        t.choose_within(|_| true, SelectionOp::Subtract, on(&rec));
+        t.choose_within(|_| true, SelectionOp::Intersect, on(&rec));
+        assert_eq!(t.pick(), None);
+        t.choose_within(|at| at.y > 50.0, SelectionOp::Add, on(&rec));
+        assert_eq!(t.chosen(), [0, 1, 2]);
+        // A layer that cannot be edited chooses nothing.
+        let mut t = PathTool::default();
+        t.choose_within(|_| true, SelectionOp::Replace, bare());
+        assert_eq!(t.pick(), None);
+    }
+
+    #[test]
+    fn a_choice_the_record_no_longer_has_is_dropped_and_not_indexed() {
+        let rec = two_lines();
+        let mut t = choosing(&rec, &[3, 4]);
+        let shorter = VectorObject::Paths(vec![open(
+            PathRole::Cut,
+            &[(0.0, 0.0), (50.0, 0.0), (100.0, 0.0)],
+            false,
+        )]);
+        t.choose_within(|_| false, SelectionOp::Subtract, on(&shorter));
+        assert!(t.chosen().is_empty());
+        assert_eq!(
+            t.frame(on(&shorter)).is_some(),
+            true,
+            "the whole path is the box now"
+        );
+    }
+
+    #[test]
+    fn the_box_is_round_the_chosen_points_or_the_whole_path_and_never_one_point() {
+        let rec = two_lines();
+        let t = choosing(&rec, &[1, 3]);
+        let source = t.frame(on(&rec)).expect("two points have a box").source();
+        assert_eq!((source.min.x, source.max.x), (50.0, 150.0));
+        // Two points on one line: the thin side is padded to four hit radii,
+        // or the box would have no inside to press.
+        assert_eq!(source.max.y - source.min.y, REACH.hit * 4.0);
+
+        let whole = choosing(&rec, &[]);
+        let source = whole.frame(on(&rec)).expect("a path has a box").source();
+        assert_eq!((source.min.x, source.max.x), (0.0, 200.0));
+
+        let mut one = choosing(&rec, &[2]);
+        assert!(one.frame(on(&rec)).is_none());
+        assert!(!one.press_box(v(100.0, 0.0), on(&rec)));
+        assert!(!one.is_held());
+        assert!(PathTool::default().frame(on(&rec)).is_none());
+    }
+
+    #[test]
+    fn dragging_inside_the_box_moves_the_chosen_points_as_one_edit() {
+        let rec = two_lines();
+        let mut t = choosing(&rec, &[1, 3]);
+        assert!(t.press_box(v(100.0, 0.0), on(&rec)));
+        t.moved(v(110.0, 40.0), false);
+        let shown = xs(t.dragged().expect("the drag is previewed"));
+        assert_eq!(
+            shown,
+            [
+                (0.0, 0.0),
+                (60.0, 40.0),
+                (100.0, 0.0),
+                (160.0, 40.0),
+                (200.0, 0.0)
+            ]
+        );
+        let dragged_box = t.frame(on(&rec)).expect("the box follows the drag");
+        assert_eq!(dragged_box.offset, v(10.0, 40.0));
+        let after = set_of(t.release(v(110.0, 40.0), on(&rec)));
+        assert_eq!(xs(&after.paths()[0]), shown);
+        assert_eq!(t.chosen(), [1, 3]);
+        // The next box is measured from where they landed.
+        let next = t.frame(on(&after)).expect("still two points").source();
+        assert_eq!((next.min.x, next.max.x), (60.0, 160.0));
+
+        // A drag that comes back to where it began is nothing at all.
+        let mut t = choosing(&rec, &[1, 3]);
+        t.press_box(v(100.0, 0.0), on(&rec));
+        t.moved(v(170.0, 90.0), false);
+        t.moved(v(100.0, 0.0), false);
+        assert_eq!(t.release(v(100.0, 0.0), on(&rec)), Commit::Nothing);
+    }
+
+    #[test]
+    fn dragging_an_edge_of_the_box_scales_from_the_far_edge() {
+        let rec = two_lines();
+        // The lower line whole: 0..100 along y = 100.
+        let mut t = PathTool::default();
+        t.choose_within(|at| at.y > 50.0, SelectionOp::Replace, on(&rec));
+        t.choose_within(|_| true, SelectionOp::Subtract, on(&rec));
+        assert_eq!(
+            t.pick(),
+            Some(Pick {
+                path: 1,
+                node: None
+            })
+        );
+        // The middle of the right-hand edge.
+        assert!(t.press_box(v(100.0, 100.0), on(&rec)));
+        t.moved(v(200.0, 100.0), false);
+        let after = set_of(t.release(v(200.0, 100.0), on(&rec)));
+        let got = xs(&after.paths()[1]);
+        for (got, want) in got
+            .iter()
+            .zip([(0.0, 100.0), (100.0, 100.0), (200.0, 100.0)])
+        {
+            assert!(
+                (got.0 - want.0).abs() < 1e-3 && (got.1 - want.1).abs() < 1e-3,
+                "{got:?} is not {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_press_outside_the_box_turns_only_once_it_has_travelled() {
+        let rec = two_lines();
+        let mut t = choosing(&rec, &[1, 3]);
+        assert!(t.press_box(v(100.0, 300.0), on(&rec)));
+        t.moved(v(103.0, 301.0), false);
+        assert_eq!(
+            t.dragged(),
+            Some(&rec.paths()[0]),
+            "a stray click turns nothing"
+        );
+        assert_eq!(t.release(v(103.0, 301.0), on(&rec)), Commit::Nothing);
+
+        // Pressed below the centre and carried round to its left: a quarter
+        // turn about (100, 0), which stands the two points on end.
+        let mut t = choosing(&rec, &[1, 3]);
+        t.press_box(v(100.0, 300.0), on(&rec));
+        t.moved(v(-200.0, 0.0), false);
+        let after = set_of(t.release(v(-200.0, 0.0), on(&rec)));
+        let path = &after.paths()[0];
+        for i in [1, 3] {
+            let at = path.nodes[i].at;
+            assert!((at.x - 100.0).abs() < 1e-2, "node {i} is at {at:?}");
+            assert!((at.y.abs() - 50.0).abs() < 1e-2, "node {i} is at {at:?}");
+        }
+        assert_eq!(
+            path.nodes[2],
+            rec.paths()[0].nodes[2],
+            "the unchosen point stays"
+        );
+        assert_ne!(path.nodes[1].at, path.nodes[3].at);
+    }
+
+    #[test]
+    fn escape_in_a_box_drag_cancels_the_drag_and_keeps_the_choice() {
+        let rec = two_lines();
+        let mut t = choosing(&rec, &[1, 3]);
+        t.press_box(v(100.0, 0.0), on(&rec));
+        t.moved(v(130.0, 30.0), false);
+        assert!(t.abandon());
+        assert!(t.dragged().is_none() && !t.is_held());
+        assert_eq!(t.chosen(), [1, 3]);
+        assert_eq!(t.release(v(130.0, 30.0), on(&rec)), Commit::Nothing);
     }
 }

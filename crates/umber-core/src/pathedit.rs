@@ -424,8 +424,15 @@ pub const MIN_BOX_SIDE: f32 = 1.0;
 
 /// The box round the nodes of `path` that `nodes` names, by where the nodes
 /// are and not where their handles reach. Padded about its centre so neither
-/// side is under [`MIN_BOX_SIDE`]. `None` for no nodes or an index off the end.
-pub fn bounds_of(path: &Path, nodes: &[usize]) -> Option<crate::geom::Rect> {
+/// side is under `least`, or under [`MIN_BOX_SIDE`] where that is larger.
+/// `None` for no nodes or an index off the end.
+///
+/// **`least` is the caller's, because it is a screen distance.** A box is
+/// taken hold of by handles on its edge and by its inside, and points on one
+/// line make a box with no inside to press: every press lands on an edge
+/// handle and scales where it meant to move. The caller passes a few hit
+/// radii, so the inside is always wider than the handles round it.
+pub fn bounds_of(path: &Path, nodes: &[usize], least: f32) -> Option<crate::geom::Rect> {
     if nodes.is_empty() {
         return None;
     }
@@ -437,7 +444,7 @@ pub fn bounds_of(path: &Path, nodes: &[usize]) -> Option<crate::geom::Rect> {
         max = max.max(at);
     }
     let centre = (min + max) * 0.5;
-    let half = ((max - min) * 0.5).max(Vec2::splat(MIN_BOX_SIDE * 0.5));
+    let half = ((max - min) * 0.5).max(Vec2::splat(least.max(MIN_BOX_SIDE) * 0.5));
     Some(crate::geom::Rect::new(centre - half, centre + half))
 }
 
@@ -515,12 +522,17 @@ mod tests {
     #[test]
     fn a_box_round_points_on_one_line_still_has_two_sides() {
         let p = path(&[(0.0, 5.0), (10.0, 5.0), (20.0, 5.0)], false);
-        let b = bounds_of(&p, &[0, 2]).expect("two nodes");
+        let b = bounds_of(&p, &[0, 2], 0.0).expect("two nodes");
         assert_eq!((b.min.x, b.max.x), (0.0, 20.0));
         assert_eq!(b.max.y - b.min.y, MIN_BOX_SIDE);
         assert_eq!((b.min.y + b.max.y) * 0.5, 5.0, "padded about the line");
-        assert!(bounds_of(&p, &[]).is_none());
-        assert!(bounds_of(&p, &[7]).is_none());
+        // The caller's least side pads the thin axis and leaves a side that
+        // is already wider alone.
+        let b = bounds_of(&p, &[0, 2], 12.0).expect("two nodes");
+        assert_eq!((b.min.x, b.max.x), (0.0, 20.0));
+        assert_eq!((b.min.y, b.max.y), (-1.0, 11.0));
+        assert!(bounds_of(&p, &[], 0.0).is_none());
+        assert!(bounds_of(&p, &[7], 0.0).is_none());
     }
 
     #[test]

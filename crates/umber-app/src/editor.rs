@@ -8191,4 +8191,218 @@ mod tests {
         assert!(ed.ui.trace.open);
         assert_eq!(ed.ui.trace.settings.margin, 12.0, "the change was kept");
     }
+
+    // --- several points of a path -------------------------------------------
+
+    /// A vector layer holding one open line of five corners along y = 100.
+    fn with_a_row() -> Editor {
+        let nodes = (0..5)
+            .map(|i| umber_core::Node::corner(Vec2::new(100.0 + i as f32 * 50.0, 100.0)))
+            .collect();
+        with_paths(vec![umber_core::Path {
+            role: umber_core::PathRole::Cut,
+            closed: false,
+            nodes,
+            ink: None,
+        }])
+    }
+
+    /// Drag the Select tool's rectangle from `a` to `b`.
+    fn sweep(ed: &mut Editor, a: Vec2, b: Vec2, op: SelectionOp) {
+        ed.selection_press(a, op);
+        ed.selection_moved(b);
+        ed.selection_release(b);
+    }
+
+    #[test]
+    fn the_select_tool_chooses_points_on_a_vector_layer_and_leaves_the_selection() {
+        let mut ed = with_a_row();
+        ed.set_tool(Tool::Select);
+        ed.ui.selection_mode = SelectionMode::Rectangle;
+        assert!(ed.selects_points());
+        assert!(ed.selection.is_none());
+
+        sweep(
+            &mut ed,
+            Vec2::new(140.0, 80.0),
+            Vec2::new(260.0, 120.0),
+            SelectionOp::Replace,
+        );
+        assert_eq!(ed.path_tool.chosen(), [1, 2, 3]);
+        assert!(ed.selection.is_none(), "no pixel selection was made");
+        assert_eq!(ed.interaction, Interaction::Idle);
+        assert!(ed.selection_draft.is_none());
+
+        sweep(
+            &mut ed,
+            Vec2::new(240.0, 80.0),
+            Vec2::new(320.0, 120.0),
+            SelectionOp::Subtract,
+        );
+        assert_eq!(ed.path_tool.chosen(), [1, 2]);
+        sweep(
+            &mut ed,
+            Vec2::new(80.0, 80.0),
+            Vec2::new(120.0, 120.0),
+            SelectionOp::Add,
+        );
+        assert_eq!(ed.path_tool.chosen(), [0, 1, 2]);
+
+        // A bare click lets go, as it deselects on a raster layer.
+        sweep(
+            &mut ed,
+            Vec2::new(400.0, 300.0),
+            Vec2::new(400.0, 300.0),
+            SelectionOp::Replace,
+        );
+        assert_eq!(ed.path_tool.pick(), None);
+    }
+
+    #[test]
+    fn the_select_tool_still_selects_pixels_on_a_raster_layer() {
+        let mut ed = path_editor();
+        ed.set_tool(Tool::Select);
+        ed.ui.selection_mode = SelectionMode::Rectangle;
+        assert!(!ed.selects_points());
+        sweep(
+            &mut ed,
+            Vec2::new(10.0, 10.0),
+            Vec2::new(60.0, 60.0),
+            SelectionOp::Replace,
+        );
+        assert!(ed.selection.is_some());
+        assert_eq!(ed.path_tool.pick(), None);
+    }
+
+    #[test]
+    fn a_standing_selection_survives_a_sweep_over_points() {
+        let mut ed = with_a_row();
+        ed.set_tool(Tool::Select);
+        ed.ui.selection_mode = SelectionMode::Rectangle;
+        // Made on a raster layer, then the vector layer is active again.
+        let vector = ed.layers.active_index();
+        ed.layers.set_active(0);
+        sweep(
+            &mut ed,
+            Vec2::new(10.0, 10.0),
+            Vec2::new(60.0, 60.0),
+            SelectionOp::Replace,
+        );
+        let before = ed.selection.clone().expect("the fixture selects");
+        ed.layers.set_active(vector);
+        sweep(
+            &mut ed,
+            Vec2::new(140.0, 80.0),
+            Vec2::new(260.0, 120.0),
+            SelectionOp::Replace,
+        );
+        assert_eq!(ed.path_tool.chosen(), [1, 2, 3]);
+        assert!(Arc::ptr_eq(
+            &before,
+            ed.selection.as_ref().expect("still there")
+        ));
+    }
+
+    #[test]
+    fn the_pick_goes_with_the_hand_to_select_and_transform_and_no_further() {
+        let mut ed = with_a_row();
+        path_ctrl_tap(&mut ed, Vec2::new(125.0, 100.0));
+        path_ctrl_tap(&mut ed, Vec2::new(150.0, 100.0));
+        path_ctrl_tap(&mut ed, Vec2::new(250.0, 100.0));
+        assert_eq!(ed.path_tool.chosen(), [1, 3], "the fixture chooses two");
+
+        ed.set_tool(Tool::Select);
+        assert_eq!(ed.path_tool.chosen(), [1, 3]);
+        ed.set_tool(Tool::Transform);
+        assert_eq!(ed.path_tool.chosen(), [1, 3]);
+        assert!(ed.path_box().is_some());
+        ed.set_tool(Tool::Path);
+        assert_eq!(ed.path_tool.chosen(), [1, 3]);
+        ed.set_tool(Tool::Transform);
+        ed.set_tool(Tool::Brush);
+        assert_eq!(ed.path_tool.pick(), None, "a brush has no use for a pick");
+    }
+
+    #[test]
+    fn the_transform_tool_moves_the_chosen_points_as_one_undo_entry() {
+        let mut ed = with_a_row();
+        path_ctrl_tap(&mut ed, Vec2::new(125.0, 100.0));
+        path_ctrl_tap(&mut ed, Vec2::new(150.0, 100.0));
+        path_ctrl_tap(&mut ed, Vec2::new(250.0, 100.0));
+        ed.set_tool(Tool::Transform);
+        let history = ed.history.len();
+
+        assert!(ed.path_box_press(Vec2::new(200.0, 100.0)), "inside the box");
+        ed.path_moved(Vec2::new(200.0, 140.0), false);
+        ed.path_release(Vec2::new(200.0, 140.0));
+
+        let at: Vec<Vec2> = record_of(&ed).paths()[0]
+            .nodes
+            .iter()
+            .map(|n| n.at)
+            .collect();
+        assert_eq!(at[1], Vec2::new(150.0, 140.0));
+        assert_eq!(at[3], Vec2::new(250.0, 140.0));
+        assert_eq!(
+            at[2],
+            Vec2::new(200.0, 100.0),
+            "the point between them stays"
+        );
+        assert_eq!(ed.history.len(), history + 1);
+        assert_eq!(ed.path_tool.chosen(), [1, 3], "and they are still chosen");
+    }
+
+    #[test]
+    fn delete_and_escape_reach_the_points_from_the_other_two_tools() {
+        let mut ed = with_a_row();
+        path_ctrl_tap(&mut ed, Vec2::new(125.0, 100.0));
+        path_ctrl_tap(&mut ed, Vec2::new(150.0, 100.0));
+        path_ctrl_tap(&mut ed, Vec2::new(250.0, 100.0));
+        ed.set_tool(Tool::Select);
+        assert!(ed.path_key_elsewhere(PathKey::Remove));
+        assert_eq!(record_of(&ed).paths()[0].nodes.len(), 3);
+
+        // A path picked whole is not Delete's from here, and is Escape's.
+        assert_eq!(ed.path_tool.pick().map(|p| p.node), Some(None));
+        assert!(!ed.path_key_elsewhere(PathKey::Remove));
+        assert_eq!(record_of(&ed).paths().len(), 1, "the path is still there");
+        assert!(ed.path_key_elsewhere(PathKey::Abandon));
+        assert_eq!(ed.path_tool.pick(), None);
+        assert!(
+            !ed.path_key_elsewhere(PathKey::Abandon),
+            "nothing left to let go of"
+        );
+
+        // And no other tool reaches them at all.
+        let mut ed = with_a_row();
+        path_ctrl_tap(&mut ed, Vec2::new(125.0, 100.0));
+        path_ctrl_tap(&mut ed, Vec2::new(150.0, 100.0));
+        assert!(
+            !ed.path_key_elsewhere(PathKey::Remove),
+            "the Path tool has its own route"
+        );
+    }
+
+    #[test]
+    fn a_sweep_on_a_locked_vector_layer_chooses_nothing_and_says_why() {
+        let mut ed = with_a_row();
+        ed.set_tool(Tool::Select);
+        ed.ui.selection_mode = SelectionMode::Rectangle;
+        ed.layers.active_mut().locked = true;
+        sweep(
+            &mut ed,
+            Vec2::new(140.0, 80.0),
+            Vec2::new(260.0, 120.0),
+            SelectionOp::Replace,
+        );
+        assert_eq!(ed.path_tool.pick(), None);
+        assert!(
+            ed.selection.is_none(),
+            "and it is not a pixel selection either"
+        );
+        assert_eq!(
+            ed.path_tool.said(),
+            Some(PathEditRefusal::Locked.sentence())
+        );
+    }
 }
