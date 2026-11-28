@@ -1922,7 +1922,15 @@ mod tests {
         let mut link = FakeLink::new().statuses(&statuses);
         let stop = AtomicBool::new(false);
         let mut stages = Vec::new();
-        let out = send(&mut link, &job, &fast(), &stop, &mut |s| {
+        // The deadline is not what this is about, and five polls against
+        // `fast`'s thirty milliseconds is a race a loaded runner loses: it
+        // read `NeverReady` on macOS. Every status is scripted, so a long
+        // deadline costs nothing.
+        let timing = Timing {
+            ready: Duration::from_secs(60),
+            ..fast()
+        };
+        let out = send(&mut link, &job, &timing, &stop, &mut |s| {
             stages.push(s);
             if matches!(s, Stage::Cutting { block: 0, .. }) {
                 stop.store(true, Ordering::SeqCst);
