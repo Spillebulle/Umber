@@ -3304,9 +3304,8 @@ mod tests {
         )]);
         t.choose_within(|_| false, SelectionOp::Subtract, on(&shorter));
         assert!(t.chosen().is_empty());
-        assert_eq!(
+        assert!(
             t.frame(on(&shorter)).is_some(),
-            true,
             "the whole path is the box now"
         );
     }

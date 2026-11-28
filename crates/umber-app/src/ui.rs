@@ -9487,6 +9487,139 @@ mod tests {
         ed
     }
 
+    /// The marks on the path in hand, as `path_marks` places them: how many
+    /// nodes are filled, how many are not, and how many handles.
+    fn marks_counted(ed: &Editor) -> (usize, usize, usize) {
+        let mut marks = Vec::new();
+        super::path_marks(ed, view_of(vec2(320.0, 220.0)), &mut marks);
+        let mut counted = (0, 0, 0);
+        for mark in &marks {
+            match mark {
+                super::PathMark::Node { picked: true, .. } => counted.0 += 1,
+                super::PathMark::Node { picked: false, .. } => counted.1 += 1,
+                super::PathMark::Handle { .. } => counted.2 += 1,
+            }
+        }
+        counted
+    }
+
+    /// Ctrl-tap node `i` of a `row_of_corners(_, 100.0)`.
+    fn ctrl_tap_node(ed: &mut Editor, i: usize) {
+        let at = glam::Vec2::new(10.0 + 100.0 * i as f32, 100.0);
+        ed.path_press(at, true);
+        ed.path_release(at);
+    }
+
+    #[test]
+    fn every_chosen_point_is_drawn_filled_and_none_shows_handles() {
+        let mut ed = picked_path(curvy());
+        ctrl_tap_node(&mut ed, 0);
+        assert_eq!(
+            marks_counted(&ed),
+            (1, 2, 1),
+            "one node picked shows its handle"
+        );
+        ctrl_tap_node(&mut ed, 2);
+        assert_eq!(ed.path_tool.chosen(), [0, 2], "the fixture chooses two");
+        assert_eq!(
+            marks_counted(&ed),
+            (2, 1, 0),
+            "two filled, one hollow, and a choice of several has no handles"
+        );
+        assert_eq!(super::path_hint(&ed), super::PATH_HINT_SEVERAL);
+    }
+
+    #[test]
+    fn a_choice_on_a_path_too_long_to_mark_is_still_marked() {
+        // Three thousand nodes a tenth of a pixel apart: all of them in view,
+        // which is past the cap, so no node is marked or hit.
+        let mut ed = picked_path(row_of_corners(3000, 0.1));
+        assert!(!ed.path_nodes_shown(), "the fixture needs too many nodes");
+        assert_eq!(marks_counted(&ed), (0, 0, 0));
+        // A sweep is how points are chosen there.
+        let ring = [
+            glam::Vec2::new(9.95, 90.0),
+            glam::Vec2::new(10.45, 90.0),
+            glam::Vec2::new(10.45, 110.0),
+            glam::Vec2::new(9.95, 110.0),
+        ];
+        ed.choose_points_within(&ring, umber_core::SelectionOp::Replace);
+        let chosen = ed.path_tool.chosen().len();
+        assert!((4..=6).contains(&chosen), "the sweep took {chosen}");
+        assert_eq!(
+            marks_counted(&ed),
+            (chosen, 0, 0),
+            "the chosen ones and no other"
+        );
+        assert_eq!(
+            super::path_hint(&ed),
+            super::PATH_HINT_SEVERAL,
+            "what can be done with them, not an instruction to zoom"
+        );
+    }
+
+    /// What `path_tool_marks` hands egui with `tool` in hand.
+    fn shapes_with(ed: &mut Editor, tool: Tool) -> usize {
+        ed.set_tool(tool);
+        let palette = Palette::of(ThemeKind::Graphite);
+        frame_shapes(&palette, vec2(320.0, 220.0), 1.0, |ui| {
+            let rect = ui.max_rect();
+            super::path_tool_marks(ui.painter(), &palette, ed, rect);
+        })
+        .len()
+    }
+
+    #[test]
+    fn the_pick_is_drawn_with_select_and_transform_in_hand_and_the_box_only_with_transform() {
+        let mut ed = picked_path(curvy());
+        ctrl_tap_node(&mut ed, 0);
+        ctrl_tap_node(&mut ed, 2);
+        let with_path = shapes_with(&mut ed, Tool::Path);
+        let with_select = shapes_with(&mut ed, Tool::Select);
+        assert!(with_path > 0);
+        assert_eq!(with_select, with_path, "the same marks, and no box");
+        assert!(ed.path_paint.frame.is_none());
+
+        let with_transform = shapes_with(&mut ed, Tool::Transform);
+        assert!(ed.path_paint.frame.is_some(), "the box is measured");
+        assert!(
+            with_transform > with_select,
+            "the box's outline and handles are drawn over the marks"
+        );
+
+        // A brush lets go of the pick, and nothing is drawn for it.
+        assert_eq!(shapes_with(&mut ed, Tool::Brush), 0);
+        // And the Transform tool with nothing picked draws nothing here.
+        assert_eq!(shapes_with(&mut ed, Tool::Transform), 0);
+    }
+
+    #[test]
+    fn a_still_frame_with_the_points_box_up_walks_no_node() {
+        let palette = Palette::of(ThemeKind::Graphite);
+        let mut ed = picked_path(curvy());
+        ctrl_tap_node(&mut ed, 0);
+        ctrl_tap_node(&mut ed, 2);
+        ed.set_tool(Tool::Transform);
+        let frame = |ed: &mut Editor| {
+            frame_shapes(&palette, vec2(320.0, 220.0), 1.0, |ui| {
+                let rect = ui.max_rect();
+                super::path_tool_marks(ui.painter(), &palette, ed, rect);
+            });
+            (ed.path_paint.preview.flattened, ed.path_paint.walked)
+        };
+        let first = frame(&mut ed);
+        assert!(first.1 > 0, "the fixture walks the path once: {first:?}");
+        assert_eq!(frame(&mut ed), first, "a still frame did work");
+
+        // A drag of the box is a rebuild a move, and the box follows it.
+        assert!(ed.path_box_press(glam::Vec2::new(110.0, 100.0)));
+        ed.path_moved(glam::Vec2::new(110.0, 130.0), false);
+        let dragged = frame(&mut ed);
+        assert!(dragged.1 > first.1, "a drag kept the old picture");
+        let offset = ed.path_paint.frame.expect("the box is up").offset;
+        assert_eq!(offset, glam::Vec2::new(0.0, 30.0));
+    }
+
     /// `node` of `curvy`'s three is at x = 10, 110, 210.
     fn picked_node(path: umber_core::Path, node: usize) -> Editor {
         let mut ed = picked_path(path);
