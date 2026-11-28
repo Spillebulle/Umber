@@ -168,6 +168,22 @@ impl Transform {
         }
     }
 
+    /// A transform that has not moved anything yet, over a rectangle that
+    /// need not sit on whole pixels or inside the canvas. For geometry rather
+    /// than pixels: the points of a path may lie anywhere.
+    ///
+    /// **The rectangle must have some extent on both axes.** A scale is a
+    /// ratio against the half-size, so a side of zero would divide by it. The
+    /// caller pads; see `pathedit::bounds_of`.
+    pub fn over(source: Rect) -> Self {
+        Self {
+            source,
+            offset: Vec2::ZERO,
+            scale: Vec2::ONE,
+            angle: 0.0,
+        }
+    }
+
     /// The rectangle the floating pixels occupy at identity.
     pub fn source(&self) -> Rect {
         self.source

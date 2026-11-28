@@ -826,6 +826,10 @@ pub struct PathPaint {
     built: Option<PaintKey>,
     /// Whether the last build had any lines to hand egui.
     lines_drawn: bool,
+    /// The box round the chosen points, in document space, while the
+    /// Transform tool is in hand. Measured in the rebuild, which is the only
+    /// place that may walk the points.
+    frame: Option<umber_core::Transform>,
     mesh: std::sync::Arc<egui::epaint::Mesh>,
     /// Meshes tessellated, for the guard that a still frame builds none.
     #[cfg(test)]
@@ -858,6 +862,8 @@ struct PaintKey {
     role: umber_core::PathRole,
     nodes_shown: bool,
     band: bool,
+    /// The Transform tool is in hand, so the points' box is drawn.
+    boxed: bool,
     center: [u32; 2],
     zoom: u32,
     view: [u32; 4],
@@ -898,24 +904,47 @@ pub(crate) fn path_marks(ed: &Editor, view: Rect, out: &mut Vec<PathMark>) -> us
     // node be hit here" for the press and the picture, which a count of the
     // moving copy would make flicker as a node crosses the edge of the view.
     // The gate is asked once, here.
-    if let Some(pick) = tool.pick()
-        && ed.path_nodes_shown()
-    {
+    if let Some(pick) = tool.pick() {
         let path = tool
             .dragged()
             .or_else(|| ed.editable_paths()?.paths().get(pick.path));
         if let Some(path) = path {
-            for (i, node) in path.nodes.iter().enumerate() {
-                walked += 1;
-                let picked = pick.node == Some(i);
-                if in_view(node.at) {
-                    out.push(PathMark::Node {
-                        at: to_screen(node.at),
-                        picked,
-                    });
+            if ed.path_nodes_shown() {
+                for (i, node) in path.nodes.iter().enumerate() {
+                    walked += 1;
+                    if in_view(node.at) {
+                        out.push(PathMark::Node {
+                            at: to_screen(node.at),
+                            picked: tool.is_chosen(i),
+                        });
+                    }
+                    // Handles are a single picked node's, never a choice's.
+                    if pick.node == Some(i) {
+                        handles_of(node, view, &to_screen, out);
+                    }
                 }
-                if picked {
-                    handles_of(node, view, &to_screen, out);
+            } else {
+                // Too many nodes in view to mark them all. The chosen ones
+                // are still marked, up to the same cap, because a sweep is
+                // how points are chosen on a path this long and a choice
+                // nobody can see is one nobody can trust. They are not
+                // hittable: the hit test reads the gate above.
+                let mut marked = 0;
+                for &i in tool.chosen() {
+                    walked += 1;
+                    let Some(node) = path.nodes.get(i) else {
+                        continue;
+                    };
+                    if in_view(node.at) {
+                        out.push(PathMark::Node {
+                            at: to_screen(node.at),
+                            picked: true,
+                        });
+                        marked += 1;
+                        if marked >= crate::pathtool::NODE_MARK_CAP {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -987,9 +1016,27 @@ fn on_device_pixel(x: f32, ppp: f32) -> f32 {
 /// already a frame. A frame whose [`PaintKey`] is unchanged hands egui last
 /// frame's mesh and marks and does nothing else.
 fn path_tool_marks(painter: &egui::Painter, p: &Palette, ed: &mut Editor, view: Rect) {
-    if ed.ui.tool != Tool::Path {
+    // The Select and the Transform tools act on the points the Path tool
+    // picked, so the pick is drawn with either in hand. Exhaustive, so a new
+    // tool has to say whether it shows a path.
+    let shown = match ed.ui.tool {
+        Tool::Path => true,
+        Tool::Select | Tool::Transform => ed.path_tool.pick().is_some(),
+        Tool::Brush | Tool::Eraser | Tool::Eyedropper | Tool::Pan | Tool::Zoom => false,
+    };
+    if !shown {
         return;
     }
+    let boxed = match ed.ui.tool {
+        Tool::Transform => ed.float.is_none(),
+        Tool::Path
+        | Tool::Select
+        | Tool::Brush
+        | Tool::Eraser
+        | Tool::Eyedropper
+        | Tool::Pan
+        | Tool::Zoom => false,
+    };
     // Taken out for the frame so the paths it reads from the editor can be
     // borrowed beside it. Nothing here allocates: the vectors move, they are
     // not copied.
@@ -1021,6 +1068,7 @@ fn path_tool_marks(painter: &egui::Painter, p: &Palette, ed: &mut Editor, view: 
         role: tool.role,
         nodes_shown: ed.path_nodes_shown(),
         band,
+        boxed,
         center: [ed.camera.center.x.to_bits(), ed.camera.center.y.to_bits()],
         zoom: ed.camera.zoom.to_bits(),
         view: [
@@ -1044,6 +1092,7 @@ fn path_tool_marks(painter: &egui::Painter, p: &Palette, ed: &mut Editor, view: 
             device,
             [under, accent],
         );
+        paint.frame = if boxed { ed.path_box() } else { None };
         paint.built = Some(key);
     }
     if paint.lines_drawn {
@@ -1080,6 +1129,10 @@ fn path_tool_marks(painter: &egui::Painter, p: &Palette, ed: &mut Editor, view: 
             painter.rect_stroke(square, 0.0, light, egui::StrokeKind::Outside);
             painter.rect_stroke(square.expand(w), 0.0, dark, egui::StrokeKind::Outside);
         }
+    }
+    if let Some(xf) = paint.frame {
+        let to_screen = crate::vectorview::screen_mapping(&ed.camera, view, ppp);
+        transform_frame(&painter, p, &xf, &to_screen);
     }
     ed.path_paint = paint;
 }
@@ -1350,8 +1403,23 @@ fn transform_box(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor, rect: Rect) {
     };
 
     let painter = ui.painter().with_clip_rect(rect);
-    let quad = float.xf.quad();
-    let corners: Vec<egui::Pos2> = quad.iter().copied().map(to_screen).collect();
+    let corners = transform_frame(&painter, p, &float.xf, &to_screen);
+    flip_buttons(ui, p, ed, rect, &corners);
+}
+
+/// The outline, the eight handles and the rotation mark of a transform, and
+/// the outline's four corners on screen.
+///
+/// One painter for the floating pixels' box and for the box round the chosen
+/// points of a path, so the two cannot come to look like different controls:
+/// they are taken hold of by the same [`umber_core::Transform::grab`].
+fn transform_frame(
+    painter: &egui::Painter,
+    p: &Palette,
+    xf: &umber_core::Transform,
+    to_screen: &impl Fn(glam::Vec2) -> egui::Pos2,
+) -> [egui::Pos2; 4] {
+    let corners = xf.quad().map(to_screen);
     // Two passes, dark then light, so the box reads over both a white canvas
     // and a black one — the same trick the selection outline uses, and the
     // under-pass is the same `accent_underlay`. It was `backdrop`; see there.
@@ -1363,13 +1431,13 @@ fn transform_box(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor, rect: Rect) {
     }
 
     for handle in umber_core::Handle::BOX {
-        let at = to_screen(float.xf.handle_at(handle));
+        let at = to_screen(xf.handle_at(handle));
         painter.circle_filled(at, 4.0, under);
         painter.circle_filled(at, 3.0, p.accent);
     }
 
-    rotate_mark(&painter, p, &float.xf, &to_screen);
-    flip_buttons(ui, p, ed, rect, &corners);
+    rotate_mark(painter, p, xf, to_screen);
+    corners
 }
 
 /// The rotation affordance: a small mark just outside the box's right-hand
@@ -3577,8 +3645,13 @@ fn options_strip(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
                 widgets::inline_slider(ui, p, value, &rail);
             }
             ui.add_space(4.0);
+            // Over a vector layer the shape chooses points, and a refusal the
+            // Path tool raised for it (a locked layer, a hidden one) is said
+            // here, where the gesture was made.
+            let points = ed.selects_points();
+            let said = ed.path_tool.said().filter(|_| points);
             ui.label(
-                egui::RichText::new(ed.ui.selection_mode.hint())
+                egui::RichText::new(said.unwrap_or(ed.ui.selection_mode.hint()))
                     .size(text::SMALL)
                     .color(p.text_dim),
             );
@@ -3597,9 +3670,13 @@ fn options_strip(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
             if ui.available_width() >= strip_budget::COMBINE {
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new(combine_hint())
-                        .size(text::SMALL)
-                        .color(p.text_dim),
+                    egui::RichText::new(if points {
+                        SELECT_POINTS_HINT
+                    } else {
+                        combine_hint()
+                    })
+                    .size(text::SMALL)
+                    .color(p.text_dim),
                 );
             }
             if ed.selection.is_some() {
@@ -3690,6 +3767,12 @@ const PATH_HINT_DRAW: &str = "Click to place points, drag to pull a curve. Click
 const PATH_HINT_EDIT_PICKED: &str = "Drag a point or a handle. Click the line to add a point, \
      drag it to move the path. Shift moves one handle alone. Delete removes.";
 const PATH_HINT_EDIT: &str = "Click a path to pick it up.";
+const PATH_HINT_SEVERAL: &str = "Drag a point to move them all. Ctrl-click adds or drops a point. \
+     Delete removes them, and the Transform tool scales and turns them.";
+/// The Select tool's second line over a vector layer, where its shape chooses
+/// points and the feather has nothing to soften.
+const SELECT_POINTS_HINT: &str = "On a vector layer the shape chooses points of a path. Delete \
+     removes them, and the Transform tool moves, scales and turns them.";
 
 /// The tooltips of the Path strip's buttons.
 const PATH_CLOSE_TIP: &str = "Join the last point to the first.";
@@ -3741,6 +3824,11 @@ pub(crate) fn path_hint(ed: &Editor) -> &'static str {
         return refusal.sentence();
     }
     let picked = ed.path_tool.pick().is_some();
+    // Before the zoom hint: a sweep is how points are chosen on a path too
+    // long to mark, and what can be done with them is the next thing to say.
+    if !ed.path_tool.chosen().is_empty() {
+        return PATH_HINT_SEVERAL;
+    }
     if picked && !ed.path_nodes_shown() {
         return PATH_HINT_ZOOM;
     }

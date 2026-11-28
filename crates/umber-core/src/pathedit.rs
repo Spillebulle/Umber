@@ -365,8 +365,187 @@ fn resampled(line: &[Vec2], closed: bool) -> Vec<Vec2> {
     out
 }
 
+/// Remove every node in `nodes`, which is sorted and holds no index twice,
+/// leaving the neighbours' handles as they were. `None` under the rule
+/// [`without_node`] keeps: fewer than two nodes left, or a closed path of
+/// fewer than three, and the path goes. Also `None` for an index off the end.
+pub fn without_nodes(path: &Path, nodes: &[usize]) -> Option<Path> {
+    if nodes.last().is_some_and(|&last| last >= path.nodes.len()) {
+        return None;
+    }
+    let left = path.nodes.len() - nodes.len();
+    let least = if path.closed { 3 } else { 2 };
+    if left < least {
+        return None;
+    }
+    let mut out = path.clone();
+    let mut gone = nodes.iter().copied().peekable();
+    let mut i = 0;
+    out.nodes.retain(|_| {
+        let drop = gone.peek() == Some(&i);
+        if drop {
+            gone.next();
+        }
+        i += 1;
+        !drop
+    });
+    Some(out)
+}
+
+/// Is `point` inside the closed outline `ring`? Nonzero winding, the rule the
+/// selection's own fill keeps, so a lasso that loops over itself has no hole
+/// in the middle of the loop. The edge from the last vertex back to the first
+/// is part of the ring. Fewer than three vertices enclose nothing.
+pub fn ring_contains(ring: &[Vec2], point: Vec2) -> bool {
+    if ring.len() < 3 {
+        return false;
+    }
+    let mut winding = 0i32;
+    let mut a = ring[ring.len() - 1];
+    for &b in ring {
+        // Which side of the edge the point is on, as a cross product.
+        let side = (b.x - a.x) * (point.y - a.y) - (point.x - a.x) * (b.y - a.y);
+        if a.y <= point.y {
+            if b.y > point.y && side > 0.0 {
+                winding += 1;
+            }
+        } else if b.y <= point.y && side < 0.0 {
+            winding -= 1;
+        }
+        a = b;
+    }
+    winding != 0
+}
+
+/// The smallest side a box round chosen points may have, in document pixels.
+/// Points on one horizontal or vertical line have no extent across it, and a
+/// scale is a ratio against that extent.
+pub const MIN_BOX_SIDE: f32 = 1.0;
+
+/// The box round the nodes of `path` that `nodes` names, by where the nodes
+/// are and not where their handles reach. Padded about its centre so neither
+/// side is under [`MIN_BOX_SIDE`]. `None` for no nodes or an index off the end.
+pub fn bounds_of(path: &Path, nodes: &[usize]) -> Option<crate::geom::Rect> {
+    if nodes.is_empty() {
+        return None;
+    }
+    let mut min = Vec2::splat(f32::INFINITY);
+    let mut max = Vec2::splat(f32::NEG_INFINITY);
+    for &i in nodes {
+        let at = path.nodes.get(i)?.at;
+        min = min.min(at);
+        max = max.max(at);
+    }
+    let centre = (min + max) * 0.5;
+    let half = ((max - min) * 0.5).max(Vec2::splat(MIN_BOX_SIDE * 0.5));
+    Some(crate::geom::Rect::new(centre - half, centre + half))
+}
+
+/// Write the nodes of `start` that `nodes` names into `out`, carried through
+/// `map`. A node's place goes through the whole map; its handles are offsets
+/// from it and go through the linear part alone, so a scale stretches a curve
+/// and a turn turns it. `out` holds a copy of `start`, and only the named
+/// nodes are written, each from `start`, so the same `out` can be written
+/// again for the next pointer move.
+pub fn transform_into(
+    start: &Path,
+    nodes: &[usize],
+    map: &crate::transform::Affine,
+    out: &mut Path,
+) {
+    for &i in nodes {
+        let (Some(from), Some(to)) = (start.nodes.get(i), out.nodes.get_mut(i)) else {
+            continue;
+        };
+        to.at = map.apply(from.at);
+        to.handle_in = map.m * from.handle_in;
+        to.handle_out = map.m * from.handle_out;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn several_nodes_go_in_one_edit_and_too_few_left_takes_the_path() {
+        let p = path(
+            &[(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (3.0, 0.0), (4.0, 0.0)],
+            false,
+        );
+        let out = without_nodes(&p, &[1, 3]).expect("three are left");
+        let xs: Vec<f32> = out.nodes.iter().map(|n| n.at.x).collect();
+        assert_eq!(xs, [0.0, 2.0, 4.0]);
+        assert!(
+            without_nodes(&p, &[0, 1, 2, 3]).is_none(),
+            "one node is no path"
+        );
+        assert!(without_nodes(&p, &[1, 9]).is_none(), "an index off the end");
+        let ring = path(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)], true);
+        assert!(without_nodes(&ring, &[0]).is_some());
+        assert!(
+            without_nodes(&ring, &[0, 1]).is_none(),
+            "a closed path wants three"
+        );
+    }
+
+    #[test]
+    fn a_ring_holds_what_is_inside_it_whichever_way_it_was_drawn() {
+        let square = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(10.0, 10.0),
+            Vec2::new(0.0, 10.0),
+        ];
+        let mut back = square;
+        back.reverse();
+        for ring in [&square[..], &back[..]] {
+            assert!(ring_contains(ring, Vec2::new(5.0, 5.0)));
+            assert!(!ring_contains(ring, Vec2::new(15.0, 5.0)));
+            assert!(!ring_contains(ring, Vec2::new(5.0, -1.0)));
+        }
+        assert!(
+            !ring_contains(&square[..2], Vec2::new(5.0, 0.0)),
+            "two points enclose nothing"
+        );
+        // The same square wound twice: nonzero keeps the inside where even-odd
+        // would punch it out.
+        let twice: Vec<Vec2> = square.iter().chain(square.iter()).copied().collect();
+        assert!(ring_contains(&twice, Vec2::new(5.0, 5.0)));
+    }
+
+    #[test]
+    fn a_box_round_points_on_one_line_still_has_two_sides() {
+        let p = path(&[(0.0, 5.0), (10.0, 5.0), (20.0, 5.0)], false);
+        let b = bounds_of(&p, &[0, 2]).expect("two nodes");
+        assert_eq!((b.min.x, b.max.x), (0.0, 20.0));
+        assert_eq!(b.max.y - b.min.y, MIN_BOX_SIDE);
+        assert_eq!((b.min.y + b.max.y) * 0.5, 5.0, "padded about the line");
+        assert!(bounds_of(&p, &[]).is_none());
+        assert!(bounds_of(&p, &[7]).is_none());
+    }
+
+    #[test]
+    fn a_map_carries_the_named_nodes_and_stretches_their_handles() {
+        let mut p = path(&[(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)], false);
+        p.nodes[1].handle_out = Vec2::new(2.0, 1.0);
+        let map = crate::transform::Affine {
+            m: glam::Mat2::from_diagonal(Vec2::new(2.0, 3.0)),
+            t: Vec2::new(100.0, 0.0),
+        };
+        let mut out = p.clone();
+        transform_into(&p, &[1], &map, &mut out);
+        assert_eq!(out.nodes[0], p.nodes[0], "an unnamed node is not written");
+        assert_eq!(out.nodes[2], p.nodes[2]);
+        assert_eq!(out.nodes[1].at, Vec2::new(120.0, 0.0));
+        assert_eq!(
+            out.nodes[1].handle_out,
+            Vec2::new(4.0, 3.0),
+            "no translation in a handle"
+        );
+        // Written again from the start, never from the last write.
+        transform_into(&p, &[1], &map, &mut out);
+        assert_eq!(out.nodes[1].at, Vec2::new(120.0, 0.0));
+    }
+
     use super::*;
     use crate::vector::PathRole;
 

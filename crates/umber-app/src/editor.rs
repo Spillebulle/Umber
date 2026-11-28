@@ -587,6 +587,16 @@ impl PathEditRefusal {
     }
 }
 
+/// Whether changing to `tool` keeps what the Path tool picked. The Select tool
+/// chooses points of the picked path and the Transform tool moves them, so
+/// both are handed the pick; every other tool lets go of it.
+fn keeps_path_pick(tool: Tool) -> bool {
+    match tool {
+        Tool::Path | Tool::Select | Tool::Transform => true,
+        Tool::Brush | Tool::Eraser | Tool::Eyedropper | Tool::Pan | Tool::Zoom => false,
+    }
+}
+
 pub(crate) fn path_refusal(sentence: &str) -> Notice {
     Notice {
         title: "No path was made".to_string(),
@@ -1365,6 +1375,9 @@ pub struct Editor {
     /// [`Editor::stroke`], and abandoned rather than carried across a tab
     /// switch — half a lasso belongs to the gesture, not to the document.
     pub selection_draft: Option<SelectionDraft>,
+    /// The outline being drawn will choose points of a path rather than make
+    /// a selection. Read once at the press: see [`Editor::selects_points`].
+    pub selection_draft_points: bool,
     /// The Path tool: its mode and role, the path being drawn, and what is
     /// picked on the active layer.
     ///
@@ -1570,6 +1583,7 @@ impl Default for Editor {
             float_text: None,
             clipboard: None,
             selection_draft: None,
+            selection_draft_points: false,
             path_tool: crate::pathtool::PathTool::default(),
             path_watch: PathWatch::default(),
             path_layers_made: Vec::new(),
@@ -1798,7 +1812,12 @@ impl Editor {
         // The one dialog the Path tool can raise is here, and this is reached
         // by the rail and the shortcuts, never by a press on the canvas.
         if self.ui.tool == Tool::Path && tool != Tool::Path {
-            self.settle_path_tool_noting();
+            self.settle_path_tool_noting_keeping(keeps_path_pick(tool));
+        } else if !keeps_path_pick(tool) {
+            // Reached from Select or Transform, which kept the pick the Path
+            // tool handed them. No draft can be up there, so there is nothing
+            // to land and nothing to say.
+            self.path_tool.let_go();
         }
         self.ui.tool = tool;
         // A half-drawn outline belongs to the tool that was drawing it. Through
@@ -2411,6 +2430,10 @@ impl Editor {
     }
 
     /// A press with the Path tool. `ctrl` borrows Edit for this one gesture.
+    ///
+    /// **Ctrl is also what adds a point to the choice**, in both modes: a Ctrl
+    /// press on a node puts it among the chosen ones, and a Ctrl tap on a
+    /// chosen one takes it out. See `PathTool::press_edit`.
     pub fn path_press(&mut self, doc: Vec2, ctrl: bool) {
         self.follow_path_ground();
         let edit = ctrl
@@ -2418,7 +2441,13 @@ impl Editor {
                 crate::pathtool::PathMode::Edit => true,
                 crate::pathtool::PathMode::Draw => false,
             };
-        self.with_path_tool(|tool, ground| tool.press(doc, edit, ground));
+        self.with_path_tool(|tool, ground| {
+            if ctrl {
+                tool.press_adding(doc, ground);
+            } else {
+                tool.press(doc, edit, ground);
+            }
+        });
         // An edit press on a layer that cannot be edited is nobody's, and
         // used to say nothing either: a Ctrl press in Draw on a locked layer
         // looked like a press that had missed.
@@ -2427,7 +2456,54 @@ impl Editor {
         }
     }
 
-    /// The pointer moved, held or hovering. `shift` moves one handle alone.
+    /// Whether the Select tool chooses points rather than pixels: the active
+    /// layer is a vector layer. Asked once, at the press that starts the
+    /// shape, so a gesture cannot change its mind half way.
+    ///
+    /// A vector layer that cannot be edited still answers true. The shape then
+    /// chooses nothing and the strip says why, which is better than a pixel
+    /// selection nobody asked for appearing over a layer that takes no paint.
+    pub fn selects_points(&self) -> bool {
+        self.layers.vector_at(self.layers.active_index()).is_some()
+    }
+
+    /// The Select tool's shape was closed over a vector layer: choose the
+    /// points inside `ring`, a closed outline in document space, by the
+    /// winding rule the selection's own fill keeps.
+    pub fn choose_points_within(&mut self, ring: &[Vec2], op: SelectionOp) {
+        self.follow_path_ground();
+        self.with_path_tool(|tool, ground| {
+            tool.choose_within(
+                |at| umber_core::pathedit::ring_contains(ring, at),
+                op,
+                ground,
+            );
+        });
+        if let Some(why) = self.path_edit_refusal() {
+            self.path_tool.say(why.sentence());
+        }
+    }
+
+    /// The box the Transform tool draws round the chosen points, where there
+    /// is one. Walks the points, so it is for a press and for the painter's
+    /// rebuild and never for a still frame.
+    pub fn path_box(&self) -> Option<umber_core::Transform> {
+        self.path_tool.frame(self.path_ground())
+    }
+
+    /// A press with the Transform tool over chosen points. False where there
+    /// is no box to take hold of, and the press is then the float's as it
+    /// always was. The move and the release are the Path tool's own.
+    pub fn path_box_press(&mut self, doc: Vec2) -> bool {
+        self.follow_path_ground();
+        if self.float.is_some() {
+            return false;
+        }
+        self.with_path_tool(|tool, ground| tool.press_box(doc, ground))
+    }
+
+    /// The pointer moved, held or hovering. `shift` moves one handle alone,
+    /// and keeps a corner of the points' box to one scale on both axes.
     pub fn path_moved(&mut self, doc: Vec2, shift: bool) {
         self.path_tool.moved(doc, shift);
     }
@@ -2488,6 +2564,30 @@ impl Editor {
         }
     }
 
+    /// Escape or Delete with the Select or the Transform tool in hand, which
+    /// keep the Path tool's pick. False with any other tool, and false where
+    /// the key has nothing of the tool's to act on, so it goes on to whatever
+    /// else it is bound to.
+    ///
+    /// **Delete wants points chosen; Escape wants only a pick.** A path picked
+    /// whole has the Transform tool's box round it, and Escape is how that is
+    /// let go of; deleting a whole path is the Path tool's to do, where the
+    /// pick was made on purpose rather than left behind by a sweep.
+    pub fn path_key_elsewhere(&mut self, key: PathKey) -> bool {
+        match self.ui.tool {
+            Tool::Select | Tool::Transform => {}
+            Tool::Path | Tool::Brush | Tool::Eraser | Tool::Eyedropper | Tool::Pan | Tool::Zoom => {
+                return false;
+            }
+        }
+        self.follow_path_ground();
+        match key {
+            PathKey::Abandon => self.path_tool.pick().is_some() && self.path_key(key),
+            PathKey::Remove => self.path_tool.has_points() && self.path_key(key),
+            PathKey::Finish | PathKey::Undo | PathKey::Redo => false,
+        }
+    }
+
     /// A command from the options strip, carried out by the route a pointer
     /// release takes: the tool answers a [`crate::pathtool::Commit`] and
     /// [`Editor::carry_out`] is the one thing that lands it. The strip collects
@@ -2545,6 +2645,13 @@ impl Editor {
     /// and the notice saying so is answered for the caller to raise. Never from
     /// a press on the canvas.
     pub fn settle_path_tool(&mut self) -> Option<Notice> {
+        self.settle_path_tool_keeping(false)
+    }
+
+    /// [`Editor::settle_path_tool`], letting go of the pick only where `keep`
+    /// is false. Going to the Select or the Transform tool keeps it, because
+    /// both act on the points the Path tool chose: see [`keeps_path_pick`].
+    fn settle_path_tool_keeping(&mut self, keep: bool) -> Option<Notice> {
         self.follow_path_ground();
         let commit = self.path_tool.settle();
         self.carry_out(commit);
@@ -2561,8 +2668,16 @@ impl Editor {
             });
             self.path_tool.abandon();
         }
-        self.path_tool.let_go();
+        if !keep {
+            self.path_tool.let_go();
+        }
         notice
+    }
+
+    fn settle_path_tool_noting_keeping(&mut self, keep: bool) {
+        if let Some(notice) = self.settle_path_tool_keeping(keep) {
+            self.add_notice(notice);
+        }
     }
 
     /// [`Editor::settle_path_tool`], with its notice raised beside whatever is
@@ -3617,6 +3732,7 @@ impl Editor {
                 // two the strip actually drew, and the draft records both
                 // regardless — the mode is what ignores the one it has no use
                 // for, so nothing here has to be kept in step with the strip.
+                self.selection_draft_points = self.selects_points();
                 self.selection_draft = Some(
                     SelectionDraft::new(self.ui.selection_mode, doc)
                         .combining(op)
@@ -3675,6 +3791,16 @@ impl Editor {
             return;
         };
         self.interaction = Interaction::Idle;
+        if std::mem::take(&mut self.selection_draft_points) {
+            // Over a vector layer the shape chooses points, and the pixel
+            // selection stands exactly as it was. The outline is the one the
+            // preview drew, tested as geometry: a point may lie off the
+            // canvas, where a rasterised mask has nothing to say.
+            let mut ring = Vec::new();
+            draft.outline_into(&mut ring);
+            self.choose_points_within(&ring, draft.op());
+            return;
+        }
         let shape = draft.finish(self.doc.size);
         self.selection =
             Selection::combined(self.selection.as_deref(), shape, draft.op()).map(Arc::new);
@@ -3684,6 +3810,7 @@ impl Editor {
     /// it started. Returns whether there was one — Escape does other things
     /// when there is not.
     pub fn cancel_selection_draft(&mut self) -> bool {
+        self.selection_draft_points = false;
         let had = self.selection_draft.take().is_some();
         if had {
             self.interaction = Interaction::Idle;

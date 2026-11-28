@@ -1427,6 +1427,14 @@ impl UmberApp {
     fn transform_press(&mut self, screen: Vec2) {
         let doc = self.editor.screen_to_doc(screen);
         self.put_down_at = None;
+        // Points of a path chosen on a vector layer: the box round them is
+        // the Path tool's, and so are the move and the release that follow.
+        // Asked before the float's own press, and it answers false whenever a
+        // float is up, so pixels being transformed are never passed over.
+        if self.editor.path_box_press(doc) {
+            self.editor.interaction = Interaction::Pathing;
+            return;
+        }
         if self.editor.float.is_some() {
             // `Handle::Rotate` is returned for outside the quad and nowhere
             // else, so this needs no second geometry test of its own.
@@ -2091,6 +2099,11 @@ impl UmberApp {
         if self.editor.ui.tool == Tool::Path {
             self.editor.settle_path_tool_noting();
             self.drain_path_layers();
+        } else {
+            // The Select and the Transform tools keep the Path tool's pick,
+            // and a box round its points under a float would be two things
+            // answering one press.
+            self.editor.path_tool.let_go();
         }
 
         let doc = self.editor.doc.size;
@@ -3415,6 +3428,12 @@ impl UmberApp {
                 if self.cancel_transform() {
                     return true;
                 }
+                // The points the Select tool chose, or the path the Transform
+                // tool has a box round. After the outline and the float, which
+                // are the gesture in hand where either is up.
+                if self.editor.path_key_elsewhere(editor::PathKey::Abandon) {
+                    return true;
+                }
             }
             // Enter closes the outline, or puts the floating pixels down. Same
             // pair, same terms.
@@ -3439,6 +3458,12 @@ impl UmberApp {
             Some(shortcuts::Direct::Remove)
                 if self.editor.ui.tool == Tool::Path
                     && self.editor.path_key(editor::PathKey::Remove) =>
+            {
+                return true;
+            }
+            // And where the Select or the Transform tool has points chosen.
+            Some(shortcuts::Direct::Remove)
+                if self.editor.path_key_elsewhere(editor::PathKey::Remove) =>
             {
                 return true;
             }

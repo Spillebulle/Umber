@@ -32,9 +32,9 @@
 //!   rule applies half way.
 
 use glam::{UVec2, Vec2};
-use umber_core::FlipAxis;
 use umber_core::pathedit::{self, Side};
 use umber_core::vector::{Node, Path, PathRole, VectorObject, VectorRefusal};
+use umber_core::{FlipAxis, Handle, SelectionOp, Transform};
 
 /// Which half of the tool is in hand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,10 +100,25 @@ pub struct Draft {
 }
 
 /// What is picked on the layer: a path, and perhaps one node of it.
+///
+/// Several nodes chosen at once are not here but in [`PathTool::chosen`], and
+/// `node` is then `None`: every rule about *the* picked node (its handles,
+/// Corner, Smooth) is a rule about a single one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pick {
     pub path: usize,
     pub node: Option<usize>,
+}
+
+/// What a press on a node means if it is let go of without travelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnTap {
+    /// Nothing more than the press already did.
+    Nothing,
+    /// A plain press on one of several chosen nodes: that node alone.
+    Only,
+    /// A Ctrl press on a chosen node: it leaves the choice.
+    Leave,
 }
 
 /// What a held press is doing.
@@ -127,11 +142,29 @@ enum Held {
         side: Side,
         start: Path,
     },
-    /// Dragging a node, from where the press was.
+    /// Dragging the node pressed, and every other chosen node with it, from
+    /// where the press was. `moving` is sorted and holds `node`.
     Node {
         path: usize,
         node: usize,
+        moving: Vec<usize>,
         press: Vec2,
+        tap: f32,
+        on_tap: OnTap,
+        start: Path,
+    },
+    /// Dragging a handle of the box round the chosen nodes. `origin` is the
+    /// box as it was pressed and `xf` is where the drag has it now.
+    Box {
+        path: usize,
+        nodes: Vec<usize>,
+        handle: Handle,
+        origin: Transform,
+        xf: Transform,
+        press: Vec2,
+        tap: f32,
+        /// A press outside the box has travelled far enough to be a turn.
+        turning: bool,
         start: Path,
     },
     /// On the picked path's line: a tap splits it, a drag carries all of it.
@@ -162,8 +195,16 @@ pub struct PathTool {
     hover: Option<Vec2>,
     said: Option<&'static str>,
     pick: Option<Pick>,
-    /// The pick before the last `Set` was asked for, which a refusal restores.
-    before: Option<Option<Pick>>,
+    /// The nodes of the picked path chosen together, sorted, when there are
+    /// two or more. **Never one**: a choice of one is `pick.node`, so the
+    /// single-node rules need no second reading. Non-empty only with a pick
+    /// whose `node` is `None`. [`PathTool::choose`] is the one writer that
+    /// fills it; every write of the pick that does not mean to keep it goes
+    /// through [`PathTool::repick`], which empties it.
+    chosen: Vec<usize>,
+    /// The pick and the choice before the last `Set` was asked for, which a
+    /// refusal restores.
+    before: Option<(Option<Pick>, Vec<usize>)>,
     /// The path being dragged as it would be if released now.
     dragged: Option<Path>,
     /// Shift on the last move, so the release shapes the path as the drag did.
@@ -211,6 +252,7 @@ impl Default for PathTool {
             hover: None,
             said: None,
             pick: None,
+            chosen: Vec::new(),
             before: None,
             dragged: None,
             alone: false,
@@ -265,6 +307,88 @@ impl PathTool {
         self.pick
     }
 
+    /// The nodes of the picked path chosen together, sorted. Empty unless
+    /// there are two or more; one chosen node is [`Pick::node`].
+    pub fn chosen(&self) -> &[usize] {
+        &self.chosen
+    }
+
+    /// Whether node `i` of the picked path is chosen, alone or among several.
+    pub fn is_chosen(&self, i: usize) -> bool {
+        self.pick.is_some_and(|p| p.node == Some(i)) || self.chosen.binary_search(&i).is_ok()
+    }
+
+    /// Whether any point is chosen. What Delete and Escape ask with a tool
+    /// other than the Path tool in hand, where a path picked with no point
+    /// chosen is not theirs to take.
+    pub fn has_points(&self) -> bool {
+        !self.chosen.is_empty() || self.pick.is_some_and(|p| p.node.is_some())
+    }
+
+    /// Every chosen node as one sorted list, a single one included.
+    fn choice(&self) -> Vec<usize> {
+        if !self.chosen.is_empty() {
+            return self.chosen.clone();
+        }
+        self.pick.and_then(|p| p.node).into_iter().collect()
+    }
+
+    /// Make `set`, sorted and with no index twice, the choice on the picked
+    /// path: none, one (which is `pick.node`) or several.
+    fn choose(&mut self, set: Vec<usize>) {
+        let Some(pick) = self.pick.as_mut() else {
+            self.chosen.clear();
+            return;
+        };
+        match set.len() {
+            0 => {
+                pick.node = None;
+                self.chosen.clear();
+            }
+            1 => {
+                pick.node = Some(set[0]);
+                self.chosen.clear();
+            }
+            _ => {
+                pick.node = None;
+                self.chosen = set;
+            }
+        }
+    }
+
+    /// Move the pick, letting go of whatever nodes were chosen together.
+    fn repick(&mut self, pick: Option<Pick>) {
+        self.pick = pick;
+        self.chosen.clear();
+    }
+
+    /// The nodes the Transform tool's box is round: the chosen ones where
+    /// there are several, or every node of a path picked with none chosen.
+    /// `None` for a single node, which has no extent to scale or turn.
+    fn targets(&self, path: &Path) -> Option<Vec<usize>> {
+        if !self.chosen.is_empty() {
+            return Some(self.chosen.clone());
+        }
+        match self.pick?.node {
+            Some(_) => None,
+            None => Some((0..path.nodes.len()).collect()),
+        }
+    }
+
+    /// The box the Transform tool draws and takes hold of: the one being
+    /// dragged, or else the one round [`PathTool::targets`] as they stand.
+    ///
+    /// Walks the targets, so it is for a press and for the painter's rebuild,
+    /// never for a still frame.
+    pub fn frame(&self, ground: Ground<'_>) -> Option<Transform> {
+        if let Held::Box { xf, .. } = &self.held {
+            return Some(*xf);
+        }
+        let (_, path) = self.picked(ground)?;
+        let nodes = self.targets(path)?;
+        Some(Transform::over(pathedit::bounds_of(path, &nodes)?))
+    }
+
     /// The path being dragged, as it would be if released now.
     pub fn dragged(&self) -> Option<&Path> {
         self.dragged.as_ref()
@@ -300,6 +424,7 @@ impl PathTool {
             | Held::Picked
             | Held::Handle { .. }
             | Held::Node { .. }
+            | Held::Box { .. }
             | Held::Segment { .. } => true,
         }
     }
@@ -427,6 +552,7 @@ impl PathTool {
             | Held::Picked
             | Held::Handle { .. }
             | Held::Node { .. }
+            | Held::Box { .. }
             | Held::Segment { .. } => {}
         }
     }
@@ -448,30 +574,42 @@ impl PathTool {
     /// Drop the pick (active layer changed, foreign revision, tab switch).
     pub fn let_go(&mut self) {
         self.touch();
-        self.pick = None;
+        self.repick(None);
         self.before = None;
         self.dragged = None;
         self.resmooth = None;
         match self.held {
             Held::Nothing | Held::Placing { .. } | Held::Closing | Held::Continuing => {}
-            Held::Picked | Held::Handle { .. } | Held::Node { .. } | Held::Segment { .. } => {
+            Held::Picked
+            | Held::Handle { .. }
+            | Held::Node { .. }
+            | Held::Box { .. }
+            | Held::Segment { .. } => {
                 self.held = Held::Nothing;
             }
         }
     }
 
-    /// A press. `edit` is `mode == Edit || ctrl`.
+    /// A press with Ctrl held, in either mode: an edit press that adds the
+    /// node under it to the choice, or on a tap takes a chosen one out.
+    pub fn press_adding(&mut self, at: Vec2, ground: Ground<'_>) {
+        self.touch();
+        self.cancel_hold();
+        self.press_edit(at, true, ground);
+    }
+
+    /// A press without Ctrl. `edit` is `mode == Edit`.
     pub fn press(&mut self, at: Vec2, edit: bool, ground: Ground<'_>) {
         self.touch();
         // A press while one is held replaces it, leaving no stale drag behind.
         self.cancel_hold();
         if edit {
-            self.press_edit(at, ground);
+            self.press_edit(at, false, ground);
             return;
         }
         self.said = None;
         // A plain press is a drawing press, and drawing lets go of the pick.
-        self.pick = None;
+        self.repick(None);
         self.before = None;
         self.dragged = None;
         let hit = ground.reach.hit;
@@ -509,8 +647,16 @@ impl PathTool {
         self.held = Held::Placing { press: at };
     }
 
-    /// An edit press, in the spec's order, first match winning.
-    fn press_edit(&mut self, at: Vec2, ground: Ground<'_>) {
+    /// An edit press, in the spec's order, first match winning. `add` is Ctrl.
+    ///
+    /// **A node press settles what it chooses at the press and what a tap
+    /// means at the release.** A plain press on a node outside the choice
+    /// picks it alone; on one of several chosen it carries all of them, and
+    /// only a tap narrows the choice to that one, or the drag would have
+    /// nothing left to carry. Ctrl puts an unchosen node into the choice at
+    /// once, so the drag that may follow carries it with the rest, and takes
+    /// a chosen one out on a tap alone, for the same reason.
+    fn press_edit(&mut self, at: Vec2, add: bool, ground: Ground<'_>) {
         let Some(record) = ground.paths else {
             // Not an editable layer: the press is nobody's.
             return;
@@ -536,14 +682,34 @@ impl PathTool {
                     return;
                 }
                 if let Some(n) = pathedit::node_at(path, at, reach.hit) {
-                    self.pick = Some(Pick {
-                        path: pick.path,
-                        node: Some(n),
-                    });
+                    let several = !self.chosen.is_empty();
+                    let (moving, on_tap) = match (add, self.is_chosen(n)) {
+                        (false, false) => {
+                            self.repick(Some(Pick {
+                                path: pick.path,
+                                node: Some(n),
+                            }));
+                            (vec![n], OnTap::Nothing)
+                        }
+                        (false, true) if several => (self.chosen.clone(), OnTap::Only),
+                        (false, true) => (vec![n], OnTap::Nothing),
+                        (true, false) => {
+                            let mut set = self.choice();
+                            if let Err(slot) = set.binary_search(&n) {
+                                set.insert(slot, n);
+                            }
+                            self.choose(set);
+                            (self.choice(), OnTap::Nothing)
+                        }
+                        (true, true) => (self.choice(), OnTap::Leave),
+                    };
                     self.held = Held::Node {
                         path: pick.path,
                         node: n,
+                        moving,
                         press: at,
+                        tap: reach.tap,
+                        on_tap,
                         start: path.clone(),
                     };
                     return;
@@ -575,11 +741,135 @@ impl PathTool {
             }
         }
         if let Some((path, _)) = best {
-            self.pick = Some(Pick { path, node: None });
+            self.repick(Some(Pick { path, node: None }));
             self.held = Held::Picked;
             return;
         }
-        self.pick = None;
+        self.repick(None);
+    }
+
+    /// A press with the Transform tool: take hold of the box round the chosen
+    /// nodes. False, and nothing is held, where there is no box.
+    ///
+    /// The box is measured afresh at every press and every drag is absolute
+    /// against it, so a gesture is one map from where the nodes were, and the
+    /// release is one edit. Nothing floats between two gestures: the box
+    /// after a turn is the upright box round where the nodes landed.
+    pub fn press_box(&mut self, at: Vec2, ground: Ground<'_>) -> bool {
+        self.touch();
+        self.cancel_hold();
+        self.sanitize(ground);
+        self.said = None;
+        self.before = None;
+        let Some((pick, path)) = self.picked(ground) else {
+            return false;
+        };
+        let Some(nodes) = self.targets(path) else {
+            return false;
+        };
+        let Some(bounds) = pathedit::bounds_of(path, &nodes) else {
+            return false;
+        };
+        let origin = Transform::over(bounds);
+        self.held = Held::Box {
+            path: pick.path,
+            nodes,
+            handle: origin.grab(at, ground.reach.hit),
+            origin,
+            xf: origin,
+            press: at,
+            tap: ground.reach.tap,
+            turning: false,
+            start: path.clone(),
+        };
+        true
+    }
+
+    /// The Select tool's shape was closed over a vector layer: choose the
+    /// nodes `inside` it.
+    ///
+    /// A plain sweep takes the line with the most nodes inside, the picked one
+    /// where two tie, and lets go where it caught nothing, which is what a
+    /// bare click with that tool has always meant. Add, Subtract and Intersect
+    /// work on the path already picked, because the choice is on one path; an
+    /// Add with nothing picked is a plain sweep. Nothing is written to the
+    /// layer.
+    pub fn choose_within(
+        &mut self,
+        inside: impl Fn(Vec2) -> bool,
+        op: SelectionOp,
+        ground: Ground<'_>,
+    ) {
+        self.touch();
+        self.cancel_hold();
+        self.sanitize(ground);
+        self.said = None;
+        self.before = None;
+        let Some(record) = ground.paths else {
+            return;
+        };
+        let hits = |path: &Path| -> Vec<usize> {
+            path.nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| inside(node.at))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let plain = match (op, self.pick) {
+            (SelectionOp::Replace, _) | (SelectionOp::Add, None) => true,
+            (SelectionOp::Add | SelectionOp::Subtract | SelectionOp::Intersect, Some(_)) => false,
+            (SelectionOp::Subtract | SelectionOp::Intersect, None) => return,
+        };
+        if plain {
+            let picked = self.pick.map(|p| p.path);
+            let mut best: Option<(usize, Vec<usize>)> = None;
+            for (i, path) in record.paths().iter().enumerate() {
+                if !is_line(path) {
+                    continue;
+                }
+                let found = hits(path);
+                let better = match &best {
+                    None => !found.is_empty(),
+                    Some((_, most)) => {
+                        found.len() > most.len() || (found.len() == most.len() && picked == Some(i))
+                    }
+                };
+                if better {
+                    best = Some((i, found));
+                }
+            }
+            match best {
+                Some((path, found)) => {
+                    if picked != Some(path) {
+                        self.resmooth = None;
+                    }
+                    self.repick(Some(Pick { path, node: None }));
+                    self.choose(found);
+                }
+                None => {
+                    self.repick(None);
+                    self.resmooth = None;
+                }
+            }
+            return;
+        }
+        let Some((_, path)) = self.picked(ground) else {
+            return;
+        };
+        let found = hits(path);
+        let mut set = self.choice();
+        match op {
+            SelectionOp::Replace => set = found,
+            SelectionOp::Add => {
+                set.extend(found);
+                set.sort_unstable();
+                set.dedup();
+            }
+            SelectionOp::Subtract => set.retain(|i| found.binary_search(i).is_err()),
+            SelectionOp::Intersect => set.retain(|i| found.binary_search(i).is_ok()),
+        }
+        self.choose(set);
     }
 
     /// The pointer moved, held or not. `alone` is Shift.
@@ -601,6 +891,25 @@ impl PathTool {
             draft,
             ..
         } = self;
+        // The box is the one hold a move writes back into: the frame is drawn
+        // from where the drag has it.
+        if let Held::Box {
+            nodes,
+            handle,
+            origin,
+            xf,
+            press,
+            tap,
+            turning,
+            start,
+            ..
+        } = held
+        {
+            *xf = box_at(*origin, *handle, *press, at, *tap, turning, alone);
+            let out = dragged.get_or_insert_with(|| start.clone());
+            pathedit::transform_into(start, nodes, &xf.matrix(), out);
+            return;
+        }
         match &*held {
             Held::Placing { .. } => {
                 if let Some(node) = draft.as_mut().and_then(|d| d.nodes.last_mut()) {
@@ -613,7 +922,7 @@ impl PathTool {
                 let out = dragged.get_or_insert_with(|| start.clone());
                 shape_into(held, at, alone, out);
             }
-            Held::Nothing | Held::Closing | Held::Continuing | Held::Picked => {}
+            Held::Nothing | Held::Closing | Held::Continuing | Held::Picked | Held::Box { .. } => {}
         }
     }
 
@@ -635,6 +944,28 @@ impl PathTool {
                 Commit::Nothing
             }
             Held::Closing => self.land(true),
+            Held::Node {
+                path,
+                node,
+                press,
+                tap,
+                on_tap,
+                ..
+            } if on_tap != OnTap::Nothing && at.distance(press) <= tap => {
+                match on_tap {
+                    OnTap::Nothing => {}
+                    OnTap::Only => self.repick(Some(Pick {
+                        path,
+                        node: Some(node),
+                    })),
+                    OnTap::Leave => {
+                        let mut set = self.choice();
+                        set.retain(|&i| i != node);
+                        self.choose(set);
+                    }
+                }
+                Commit::Nothing
+            }
             Held::Handle {
                 path, ref start, ..
             }
@@ -650,8 +981,29 @@ impl PathTool {
                 if next == *start {
                     return Commit::Nothing;
                 }
-                let keep = self.pick;
-                self.set(record.with_path(path, next), keep)
+                self.set_keeping(record.with_path(path, next))
+            }
+            Held::Box {
+                path,
+                ref nodes,
+                handle,
+                origin,
+                press,
+                tap,
+                mut turning,
+                ref start,
+                ..
+            } => {
+                let Some(record) = ground.paths else {
+                    return Commit::Nothing;
+                };
+                let xf = box_at(origin, handle, press, at, tap, &mut turning, self.alone);
+                let mut next = start.clone();
+                pathedit::transform_into(start, nodes, &xf.matrix(), &mut next);
+                if next == *start {
+                    return Commit::Nothing;
+                }
+                self.set_keeping(record.with_path(path, next))
             }
             Held::Segment {
                 path,
@@ -680,8 +1032,7 @@ impl PathTool {
                 if next == *start {
                     return Commit::Nothing;
                 }
-                let keep = self.pick;
-                self.set(record.with_path(path, next), keep)
+                self.set_keeping(record.with_path(path, next))
             }
         }
     }
@@ -725,7 +1076,7 @@ impl PathTool {
     }
 
     /// Escape. True when it consumed the key. A draft goes first, then the
-    /// node picked, then the path, one for each press of the key.
+    /// node or nodes chosen, then the path, one for each press of the key.
     pub fn abandon(&mut self) -> bool {
         self.touch();
         self.said = None;
@@ -735,7 +1086,7 @@ impl PathTool {
             | Held::Closing
             | Held::Continuing
             | Held::Picked => {}
-            Held::Handle { .. } | Held::Node { .. } | Held::Segment { .. } => {
+            Held::Handle { .. } | Held::Node { .. } | Held::Box { .. } | Held::Segment { .. } => {
                 // Escape in the middle of a drag cancels the drag and no more.
                 self.held = Held::Nothing;
                 self.dragged = None;
@@ -744,6 +1095,11 @@ impl PathTool {
         }
         self.held = Held::Nothing;
         if self.draft.take().is_some() {
+            return true;
+        }
+        // Several chosen nodes go before the path does, as one node would.
+        if !self.chosen.is_empty() {
+            self.chosen.clear();
             return true;
         }
         if let Some(pick) = self.pick.as_mut() {
@@ -793,14 +1149,16 @@ impl PathTool {
                 // whatever is there now is where the next drag starts from.
                 self.resmooth = None;
                 // Only a `Set` that is outstanding has a pick to put back.
-                if let Some(previous) = self.before.take() {
-                    self.pick = previous;
+                if let Some((pick, chosen)) = self.before.take() {
+                    self.pick = pick;
+                    self.chosen = chosen;
                 }
             }
         }
     }
 
-    /// Delete or Backspace with no draft: the node picked, or else the path.
+    /// Delete or Backspace with no draft: the node or nodes chosen, or else
+    /// the path. Several nodes go in one edit.
     pub fn remove(&mut self, ground: Ground<'_>) -> Commit {
         self.touch();
         self.cancel_hold();
@@ -809,6 +1167,17 @@ impl PathTool {
             return Commit::Nothing;
         };
         let path = &record.paths()[pick.path];
+        if !self.chosen.is_empty() {
+            let keep = Some(Pick {
+                path: pick.path,
+                node: None,
+            });
+            return match pathedit::without_nodes(path, &self.chosen) {
+                Some(next) => self.set(record.with_path(pick.path, next), keep),
+                // Too few would be left to be a path: it goes whole.
+                None => self.set(record.without_path(pick.path), None),
+            };
+        }
         if let Some(n) = pick.node
             && let Some(next) = pathedit::without_node(path, n)
         {
@@ -842,8 +1211,7 @@ impl PathTool {
             return Commit::Nothing;
         }
         next.role = role;
-        let keep = self.pick;
-        self.set(record.with_path(pick.path, next), keep)
+        self.set_keeping(record.with_path(pick.path, next))
     }
 
     /// The pick's role while there is a pick, otherwise the one for new paths.
@@ -866,8 +1234,7 @@ impl PathTool {
             return Commit::Nothing;
         }
         next.closed = !next.closed;
-        let keep = self.pick;
-        self.set(record.with_path(pick.path, next), keep)
+        self.set_keeping(record.with_path(pick.path, next))
     }
 
     /// Both handles of the picked node to zero.
@@ -905,9 +1272,9 @@ impl PathTool {
     /// and not written until [`PathTool::commit_smoothing`]. Zero is the
     /// source itself, so dragging back to the start puts the path back.
     ///
-    /// The node pick is let go, because the refit's nodes are not the ones
-    /// that were picked and a handle drawn for the old index would sit on a
-    /// node that is not there.
+    /// The node pick is let go, and several chosen nodes with it, because the
+    /// refit's nodes are not the ones that were picked and a handle drawn for
+    /// the old index would sit on a node that is not there.
     pub fn preview_smoothing(&mut self, amount: f32, ground: Ground<'_>) {
         self.touch();
         self.sanitize(ground);
@@ -942,10 +1309,10 @@ impl PathTool {
         r.amount = amount;
         r.pending = true;
         self.said = None;
-        self.pick = Some(Pick {
+        self.repick(Some(Pick {
             path: pick.path,
             node: None,
-        });
+        }));
         self.dragged = Some(next);
     }
 
@@ -1008,8 +1375,7 @@ impl PathTool {
         }
         let mut next = path.clone();
         next.nodes[n] = node;
-        let keep = self.pick;
-        self.set(record.with_path(pick.path, next), keep)
+        self.set_keeping(record.with_path(pick.path, next))
     }
 
     /// The pick and its path, where the ground still has both.
@@ -1020,7 +1386,8 @@ impl PathTool {
     }
 
     /// Drop a pick the ground no longer has: a path off the end, a node off
-    /// the end of its path, or a path that is not a line. Indexing a stale pick
+    /// the end of its path (chosen alone or among several), or a path that is
+    /// not a line. Indexing a stale pick
     /// would be a panic on the pointer path.
     fn sanitize(&mut self, ground: Ground<'_>) {
         let Some(record) = ground.paths else {
@@ -1030,21 +1397,38 @@ impl PathTool {
             return;
         };
         match record.paths().get(pick.path).filter(|p| is_line(p)) {
-            None => self.pick = None,
+            None => self.repick(None),
             Some(path) => {
                 if pick.node.is_some_and(|n| n >= path.nodes.len()) {
                     self.pick = Some(Pick { node: None, ..pick });
+                }
+                // Sorted, so the last is the only one that can be off the end.
+                if self.chosen.last().is_some_and(|&n| n >= path.nodes.len()) {
+                    self.chosen.clear();
                 }
             }
         }
     }
 
+    /// [`PathTool::set`] for an edit that moves nodes and neither adds nor
+    /// removes one: the pick and the nodes chosen together stand as they were.
+    fn set_keeping(&mut self, result: Result<VectorObject, VectorRefusal>) -> Commit {
+        let (pick, chosen) = (self.pick, self.chosen.clone());
+        let commit = self.set(result, pick);
+        if matches!(commit, Commit::Set(_)) {
+            self.chosen = chosen;
+        }
+        commit
+    }
+
     /// Turn the record `with_path` produced into a commit, moving the pick as
-    /// the edit wants. A refusal says why and leaves the pick alone.
+    /// the edit wants and **letting go of the nodes chosen together**, since
+    /// an edit that adds or removes a node renumbers them. A refusal says why
+    /// and leaves the pick and the choice alone.
     fn set(&mut self, result: Result<VectorObject, VectorRefusal>, pick: Option<Pick>) -> Commit {
         match result {
             Ok(record) => {
-                self.before = Some(self.pick);
+                self.before = Some((self.pick, std::mem::take(&mut self.chosen)));
                 self.pick = pick;
                 // Any other edit changes the path under the rail, so its
                 // source is no longer what is on the layer.
@@ -1099,6 +1483,37 @@ impl PathTool {
     }
 }
 
+/// Where a drag of the box's `handle` from `press` to `at` has it, always from
+/// `origin`, the box as it was pressed, so a drag back to the press is the box
+/// it began as and commits nothing.
+///
+/// **A press outside the box turns nothing until it has left the tap slop**,
+/// and `turning` latches once it has, so a turn carried back through the slop
+/// goes on being a turn. Outside is the whole canvas, and a stray click there
+/// must not nudge every chosen node by a fraction of a degree.
+fn box_at(
+    origin: Transform,
+    handle: Handle,
+    press: Vec2,
+    at: Vec2,
+    tap: f32,
+    turning: &mut bool,
+    uniform: bool,
+) -> Transform {
+    match handle {
+        Handle::Rotate => {
+            if !*turning && at.distance(press) <= tap {
+                return origin;
+            }
+            *turning = true;
+        }
+        Handle::Move | Handle::Scale { .. } => {}
+    }
+    let mut xf = origin;
+    xf.drag(handle, press, at, uniform);
+    xf
+}
+
 /// The dragged path for a hold with the pointer at `at`, recomputed from the
 /// press state, as a fresh copy for the release. `None` for a hold that drags
 /// nothing, and for a drag on a line that has not yet left the tap slop.
@@ -1113,7 +1528,13 @@ fn shaped(held: &Held, at: Vec2, alone: bool) -> Option<Path> {
             }
             start
         }
-        Held::Nothing | Held::Placing { .. } | Held::Closing | Held::Continuing | Held::Picked => {
+        // The box is shaped where it is released, from its own map.
+        Held::Nothing
+        | Held::Placing { .. }
+        | Held::Closing
+        | Held::Continuing
+        | Held::Picked
+        | Held::Box { .. } => {
             return None;
         }
     };
@@ -1138,9 +1559,28 @@ fn shape_into(held: &Held, at: Vec2, alone: bool, out: &mut Path) {
             out.nodes[*node] = pathedit::with_handle(from, *side, at - from.at, !alone);
         }
         Held::Node {
-            node, press, start, ..
+            moving,
+            press,
+            tap,
+            on_tap,
+            start,
+            ..
         } => {
-            out.nodes[*node].at = start.nodes[*node].at + (at - *press);
+            // A press whose tap means something does not move until it is
+            // clearly a drag, or the tap would nudge every chosen node.
+            let by = match on_tap {
+                OnTap::Nothing => at - *press,
+                OnTap::Only | OnTap::Leave => {
+                    if at.distance(*press) > *tap {
+                        at - *press
+                    } else {
+                        Vec2::ZERO
+                    }
+                }
+            };
+            for &i in moving {
+                out.nodes[i].at = start.nodes[i].at + by;
+            }
         }
         Held::Segment {
             press, tap, start, ..
@@ -1155,7 +1595,13 @@ fn shape_into(held: &Held, at: Vec2, alone: bool, out: &mut Path) {
                 moved.at = was.at + by;
             }
         }
-        Held::Nothing | Held::Placing { .. } | Held::Closing | Held::Continuing | Held::Picked => {}
+        // The box writes through its own map, in `moved` and in `release`.
+        Held::Nothing
+        | Held::Placing { .. }
+        | Held::Closing
+        | Held::Continuing
+        | Held::Picked
+        | Held::Box { .. } => {}
     }
 }
 
