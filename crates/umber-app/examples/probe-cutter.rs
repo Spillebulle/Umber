@@ -1,4 +1,4 @@
-//! Ask a Silhouette Portrait 3 who it is and how it is, and nothing else.
+//! Ask a Silhouette Portrait 3 or 4 who it is and how it is, and nothing else.
 //!
 //! ```sh
 //! cargo run -p umber-app --example probe-cutter
@@ -6,7 +6,7 @@
 //!
 //! Nobody working on Umber has run `cutter::UsbPrint` against a machine, so
 //! this is how somebody with one finds out what it actually says. It lists every
-//! Silhouette the USB printing driver can see, opens the Portrait 3, and sends
+//! Silhouette the USB printing driver can see, opens the first Portrait, and sends
 //! the three harmless commands `cutter::probe` is made of: initialise, ask for
 //! the firmware string, ask for the status. **It moves nothing**: no media is
 //! set up, no marks are searched for and no point is sent. Every byte written
@@ -20,14 +20,12 @@
 //! asks for it exclusively, so with Studio running this says the cutter is
 //! busy and stops.
 //!
-//! Exits with failure when no Portrait 3 is found, when it is busy, or when it
+//! Exits with failure when no Portrait is found, when it is busy, or when it
 //! does not answer.
 
 use std::process::ExitCode;
 
-use umber_app::cutter::{
-    self, LinkError, Logged, PORTRAIT_3, SendError, Status, Timing, UsbPrint, escaped,
-};
+use umber_app::cutter::{self, LinkError, Logged, SendError, Status, Timing, UsbPrint, escaped};
 
 fn main() -> ExitCode {
     let paths = UsbPrint::paths();
@@ -44,11 +42,11 @@ fn main() -> ExitCode {
         }
     }
 
-    let link = match UsbPrint::open(PORTRAIT_3) {
+    let link = match UsbPrint::open() {
         Ok(link) => link,
         Err(e) => return fail(e),
     };
-    println!("Opened the Portrait 3. Sending the three harmless commands.");
+    println!("Opened the cutter. Sending the three harmless commands.");
 
     let mut link = Logged::new(link, |line| println!("  {line}"));
     match cutter::probe(&mut link, &Timing::REAL) {

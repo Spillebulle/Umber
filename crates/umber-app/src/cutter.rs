@@ -34,6 +34,34 @@ use umber_core::cutjob::{ETX, Job};
 pub const VENDOR: u16 = 0x0b4d;
 /// The Portrait 3's product id.
 pub const PORTRAIT_3: u16 = 0x113a;
+/// The Portrait 4's product id.
+pub const PORTRAIT_4: u16 = 0x113f;
+
+/// The machines Umber will open, by product id, with the name each goes by.
+///
+/// A list and not "any Silhouette", because what is sent is the Portrait's
+/// conversation: a Cameo has two tool holders and a wider bed, and sending it
+/// this would be a guess with a blade in it. The Portrait 4 is here because
+/// the reference implementation files it with the Portrait 3 everywhere it
+/// branches on the model (one tool, the same command set). **The first
+/// release looked for the Portrait 3 alone**, and an artist's Portrait 4 was
+/// listed as found and then reported as not found, in two consecutive lines.
+///
+/// What the two differ in is not yet acted on: the Portrait 4 reaches 216 mm
+/// across where `MAX_CUT_WIDTH_MM` is the Portrait 3's 203, and its own mat
+/// is 8.5 by 12 inches, `TG11` in the reference, where a job sends `TG3`.
+/// Both are the conservative reading for the wider machine.
+pub const MODELS: [(u16, &str); 2] = [(PORTRAIT_3, "Portrait 3"), (PORTRAIT_4, "Portrait 4")];
+
+/// The name of the model a device interface path belongs to, where it is one
+/// of [`MODELS`].
+#[cfg(any(windows, test))]
+fn model_of(path: &str) -> Option<&'static str> {
+    MODELS
+        .iter()
+        .find(|(pid, _)| is_cutter(path, Some(*pid)))
+        .map(|(_, name)| *name)
+}
 
 /// Initialise: the machine forgets any half-received command.
 const INIT: &[u8] = b"\x1b\x04";
@@ -651,9 +679,18 @@ pub fn found_lines(paths: &[String]) -> Vec<String> {
     }
     paths
         .iter()
-        .map(|p| match shown_path(p) {
-            Some(shown) => format!("Found a Silhouette at {shown}"),
-            None => "Found a Silhouette (path not shown)".to_string(),
+        .map(|p| {
+            // Said by name where it is a model Umber opens, and said to be
+            // one it does not where it is not, so the line that follows a
+            // refusal is never the first the artist hears of it.
+            let what = match model_of(p) {
+                Some(name) => format!("a Silhouette {name}"),
+                None => "a Silhouette that Umber cannot drive yet".to_string(),
+            };
+            match shown_path(p) {
+                Some(shown) => format!("Found {what} at {shown}"),
+                None => format!("Found {what} (path not shown)"),
+            }
         })
         .collect()
 }
@@ -1018,13 +1055,13 @@ pub struct UsbPrint {
 }
 
 impl UsbPrint {
-    /// Open the first machine of `product` that is plugged in.
-    pub fn open(product: u16) -> Result<UsbPrint, LinkError> {
+    /// Open the first machine that is plugged in and is one of [`MODELS`].
+    pub fn open() -> Result<UsbPrint, LinkError> {
         #[cfg(windows)]
         {
             let path = win::interface_paths()
                 .into_iter()
-                .find(|p| is_cutter(p, Some(product)))
+                .find(|p| model_of(p).is_some())
                 .ok_or(LinkError::NotFound)?;
             Ok(UsbPrint {
                 reader: Reader::new(win::Port::open(&path)?),
@@ -1032,7 +1069,6 @@ impl UsbPrint {
         }
         #[cfg(not(windows))]
         {
-            let _ = product;
             Err(LinkError::Unsupported)
         }
     }
@@ -2653,6 +2689,15 @@ mod tests {
         let in_serial = format!("\\\\?\\usb#vid_04b8&pid_0005#vid_0b4d&pid_113a#{GUID}");
 
         assert!(is_cutter(&portrait, Some(PORTRAIT_3)));
+        // The path an artist's Portrait 4 reported, which the first release
+        // listed as found and then could not find.
+        let four = format!("\\\\?\\usb#vid_0b4d&pid_113f#ABC#{GUID}");
+        assert_eq!(model_of(&four), Some("Portrait 4"));
+        assert_eq!(model_of(&portrait), Some("Portrait 3"));
+        assert_eq!(model_of(&shouting), Some("Portrait 3"));
+        assert_eq!(model_of(&other), None, "a Cameo 4 is not driven");
+        assert_eq!(model_of(&printer), None);
+        assert_eq!(model_of(&in_serial), None);
         assert!(is_cutter(&portrait, None));
         assert!(is_cutter(&shouting, Some(PORTRAIT_3)));
         assert!(!is_cutter(&other, Some(PORTRAIT_3)));
@@ -3143,9 +3188,9 @@ mod tests {
             assert_eq!(
                 found_lines(&[path.to_string(), "b".to_string()]),
                 vec![
-                    r"Found a Silhouette at \\?\usb#vid_0b4d&pid_113a#<serial>#{28d78fad-5a12-11d1-ae5b-0000f803a8c2}"
+                    r"Found a Silhouette Portrait 3 at \\?\usb#vid_0b4d&pid_113a#<serial>#{28d78fad-5a12-11d1-ae5b-0000f803a8c2}"
                         .to_string(),
-                    "Found a Silhouette (path not shown)".to_string()
+                    "Found a Silhouette that Umber cannot drive yet (path not shown)".to_string()
                 ]
             );
             // Whatever the opener logs reaches the log, ahead of any transfer.

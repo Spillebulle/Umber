@@ -2442,7 +2442,12 @@ conversation is a rule about a scripted fake until somebody has.
   every test hands `Worker::start` an opener of its own.
 - **Not yet verified on hardware**, and the release that carries this exists so
   the artist can find out:
-  - whether USBPRINT opens and answers on a Portrait 3 at all;
+  - whether USBPRINT opens and answers at all. **The artist's machine is a
+    Portrait 4** (`pid_113f`), not the Portrait 3 everything here was written
+    for, and 0.1.10 listed it as found and then reported none, because
+    `open` matched one product id. `cutter::MODELS` is the list now. The
+    Portrait 4 is driven as a Portrait 3: 203 mm across where it reaches 216,
+    and `TG3` where the reference's 8.5 by 12 inch mat is `TG11`;
   - which way round a sheet goes in, and whether `y,x` lands as expected;
   - whether printed marks are found at 10 mm inset with a search origin of zero
     and a 0.5 mm stroke;

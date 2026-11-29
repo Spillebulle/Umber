@@ -26,22 +26,22 @@ Layers and History modules](docs/images/window.png)
 
 ## Install
 
-**Umber 0.1.10.** Take the file for your system, or browse the
+**Umber 0.1.11.** Take the file for your system, or browse the
 [release itself](https://github.com/Spillebulle/umber/releases/latest) for the
 notes and the checksums.
 
 | Your system | x86-64 | ARM64 |
 |---|---|---|
-| Windows | [Installer](https://github.com/Spillebulle/umber/releases/download/v0.1.10/umber-setup-0.1.10-x64.exe) | [Installer](https://github.com/Spillebulle/umber/releases/download/v0.1.10/umber-setup-0.1.10-arm64.exe) |
-| macOS | [`.tar.gz`](https://github.com/Spillebulle/umber/releases/download/v0.1.10/umber-0.1.10-universal-apple-darwin.tar.gz), one universal binary with both slices | *(the same file)* |
-| Debian, Ubuntu, Mint | [`.deb`](https://github.com/Spillebulle/umber/releases/download/v0.1.10/umber_0.1.10_amd64.deb) | [`.deb`](https://github.com/Spillebulle/umber/releases/download/v0.1.10/umber_0.1.10_arm64.deb) |
-| Fedora, RHEL, openSUSE | [`.rpm`](https://github.com/Spillebulle/umber/releases/download/v0.1.10/umber-0.1.10-1.x86_64.rpm) | [`.rpm`](https://github.com/Spillebulle/umber/releases/download/v0.1.10/umber-0.1.10-1.aarch64.rpm) |
-| Arch, CachyOS | [`.pkg.tar.zst`](https://github.com/Spillebulle/umber/releases/download/v0.1.10/umber-bin-0.1.10-1-x86_64.pkg.tar.zst) | not built |
-| Any other Linux | [AppImage](https://github.com/Spillebulle/umber/releases/download/v0.1.10/Umber-0.1.10-x86_64.AppImage), one file with nothing to install | [AppImage](https://github.com/Spillebulle/umber/releases/download/v0.1.10/Umber-0.1.10-aarch64.AppImage) |
-| Flatpak | [`.flatpak` bundle](https://github.com/Spillebulle/umber/releases/download/v0.1.10/umber-0.1.10-x86_64.flatpak) | not built |
-| Windows, `.msi` to deploy | [`.msi`](https://github.com/Spillebulle/umber/releases/download/v0.1.10/umber-0.1.10-x64.msi) | [`.msi`](https://github.com/Spillebulle/umber/releases/download/v0.1.10/umber-0.1.10-arm64.msi) |
-| Windows, no installer | [`.zip`](https://github.com/Spillebulle/umber/releases/download/v0.1.10/umber-0.1.10-x86_64-pc-windows-msvc.zip) | [`.zip`](https://github.com/Spillebulle/umber/releases/download/v0.1.10/umber-0.1.10-aarch64-pc-windows-msvc.zip) |
-| Linux, no package | [`.tar.gz`](https://github.com/Spillebulle/umber/releases/download/v0.1.10/umber-0.1.10-x86_64-unknown-linux-gnu.tar.gz) | [`.tar.gz`](https://github.com/Spillebulle/umber/releases/download/v0.1.10/umber-0.1.10-aarch64-unknown-linux-gnu.tar.gz) |
+| Windows | [Installer](https://github.com/Spillebulle/umber/releases/download/v0.1.11/umber-setup-0.1.11-x64.exe) | [Installer](https://github.com/Spillebulle/umber/releases/download/v0.1.11/umber-setup-0.1.11-arm64.exe) |
+| macOS | [`.tar.gz`](https://github.com/Spillebulle/umber/releases/download/v0.1.11/umber-0.1.11-universal-apple-darwin.tar.gz), one universal binary with both slices | *(the same file)* |
+| Debian, Ubuntu, Mint | [`.deb`](https://github.com/Spillebulle/umber/releases/download/v0.1.11/umber_0.1.11_amd64.deb) | [`.deb`](https://github.com/Spillebulle/umber/releases/download/v0.1.11/umber_0.1.11_arm64.deb) |
+| Fedora, RHEL, openSUSE | [`.rpm`](https://github.com/Spillebulle/umber/releases/download/v0.1.11/umber-0.1.11-1.x86_64.rpm) | [`.rpm`](https://github.com/Spillebulle/umber/releases/download/v0.1.11/umber-0.1.11-1.aarch64.rpm) |
+| Arch, CachyOS | [`.pkg.tar.zst`](https://github.com/Spillebulle/umber/releases/download/v0.1.11/umber-bin-0.1.11-1-x86_64.pkg.tar.zst) | not built |
+| Any other Linux | [AppImage](https://github.com/Spillebulle/umber/releases/download/v0.1.11/Umber-0.1.11-x86_64.AppImage), one file with nothing to install | [AppImage](https://github.com/Spillebulle/umber/releases/download/v0.1.11/Umber-0.1.11-aarch64.AppImage) |
+| Flatpak | [`.flatpak` bundle](https://github.com/Spillebulle/umber/releases/download/v0.1.11/umber-0.1.11-x86_64.flatpak) | not built |
+| Windows, `.msi` to deploy | [`.msi`](https://github.com/Spillebulle/umber/releases/download/v0.1.11/umber-0.1.11-x64.msi) | [`.msi`](https://github.com/Spillebulle/umber/releases/download/v0.1.11/umber-0.1.11-arm64.msi) |
+| Windows, no installer | [`.zip`](https://github.com/Spillebulle/umber/releases/download/v0.1.11/umber-0.1.11-x86_64-pc-windows-msvc.zip) | [`.zip`](https://github.com/Spillebulle/umber/releases/download/v0.1.11/umber-0.1.11-aarch64-pc-windows-msvc.zip) |
+| Linux, no package | [`.tar.gz`](https://github.com/Spillebulle/umber/releases/download/v0.1.11/umber-0.1.11-x86_64-unknown-linux-gnu.tar.gz) | [`.tar.gz`](https://github.com/Spillebulle/umber/releases/download/v0.1.11/umber-0.1.11-aarch64-unknown-linux-gnu.tar.gz) |
 
 The `.deb`, the `.rpm` and the Arch package add the
 [Spillebulle archive](https://spillebulle.github.io/packages/) as they install,
@@ -225,7 +225,7 @@ in millimetres. Each piece of artwork gets a line of its own.
 
 ## Print and cut
 
-Umber can make stickers with a **Silhouette Portrait 3**. Draw the cut lines on
+Umber can make stickers with a **Silhouette Portrait 3 or 4**. Draw the cut lines on
 a vector layer with the Path tool or Trace outline, then switch on
 **File → Registration marks**. Keep artwork out of the three outlined corners,
 because that is where the cutter looks.
@@ -437,7 +437,7 @@ a speed-derived approximation, and a mouse always paints at full pressure.
   points on more than one path at once. Lines that look like brush strokes and
   stay editable are further off still.
 - **Sending to a cutter is new and has not been tried on a real machine yet.**
-  It works on Windows only, and with a Silhouette Portrait 3 and nothing else.
+  It works on Windows only, and with a Silhouette Portrait 3 or 4 and nothing else.
   Start with Check connection, then a pen on plain paper. Printing is done by
   exporting the PDF and printing that, not from inside Umber.
 - **Picking a colour from outside the window is Windows only.** Inside the

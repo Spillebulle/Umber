@@ -3006,8 +3006,7 @@ impl UmberApp {
             for line in cutter::found_lines(&cutter::UsbPrint::paths()) {
                 log(line);
             }
-            cutter::UsbPrint::open(cutter::PORTRAIT_3)
-                .map(|link| Box::new(link) as Box<dyn Link + Send>)
+            cutter::UsbPrint::open().map(|link| Box::new(link) as Box<dyn Link + Send>)
         });
         let proxy = self.proxy.clone();
         self.editor.cutter.begin(work, open, Timing::REAL, move || {

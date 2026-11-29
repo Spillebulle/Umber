@@ -12,6 +12,26 @@ version here must match `workspace.package.version` in `Cargo.toml`; the test
 `the_changelog_describes_this_version` fails the build if it does not, so a
 release cannot be cut without notes.
 
+## 0.1.11
+
+The cutter dialog finds a Silhouette Portrait 4.
+
+### Fixed
+
+- **A Portrait 4 was found and then reported as not found.** Umber looked for
+  the Portrait 3 alone, so Check connection and Send both stopped at "No cutter
+  was found" with a Portrait 4 plugged in. Both machines are opened now, and
+  the log names the model it found.
+- **A Silhouette that Umber cannot drive is said to be one.** The log used to
+  list any Silhouette as found and then say none was.
+
+### Not yet
+
+- The Portrait 4 is treated as a Portrait 3. It cuts up to 203 mm across where
+  the machine can reach 216 mm, and it is told it has the 8 by 12 inch mat.
+- Nothing has been cut on a real machine yet. Start with Check connection, then
+  a pen on plain paper.
+
 ## 0.1.10
 
 Choose several points of a path and work on them together.
