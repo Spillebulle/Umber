@@ -55,7 +55,6 @@ pub const MODELS: [(u16, &str); 2] = [(PORTRAIT_3, "Portrait 3"), (PORTRAIT_4, "
 
 /// The name of the model a device interface path belongs to, where it is one
 /// of [`MODELS`].
-#[cfg(any(windows, test))]
 fn model_of(path: &str) -> Option<&'static str> {
     MODELS
         .iter()
@@ -909,7 +908,6 @@ fn checked(firmware: &str, status: Result<Status, Vec<u8>>) -> String {
 /// A path reads `\\?\usb#vid_0b4d&pid_113a#<instance>#{<interface>}`, so the
 /// ids are the `&`-separated tokens of the second `#` field and nowhere else:
 /// an instance string is the device's own and may hold anything.
-#[cfg(any(windows, test))]
 fn is_cutter(path: &str, product: Option<u16>) -> bool {
     let path = path.to_ascii_lowercase();
     let Some(ids) = path.split('#').nth(1) else {
