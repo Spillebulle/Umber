@@ -117,11 +117,16 @@ pub fn pick<'a>(devices: &'a [Device], chosen: Option<&str>) -> Option<&'a Devic
         .or_else(|| devices.iter().find(drivable))
 }
 
-/// Whether the firmware's own name disagrees with the model the ids gave.
+/// Whether the firmware's own name says it is a different machine from the
+/// one the ids gave.
 ///
-/// The firmware answers `Portrait 4 V1.05`. Where that does not start with
-/// the table's name the log says so, and nothing else changes: the ids are
-/// what the job was planned from, and a firmware string is free text.
+/// The firmware answers `Portrait 4 V1.05`. It disagrees only where it
+/// starts with the name of **another** machine in the table and not with
+/// this one's, taking the longest name that fits. Merely not starting with this one's is not enough: the
+/// table's names are Umber's, a Cameo Pro Mk II calls itself
+/// `CAMEO PRO MARK2`, and a line that fires on every job of a machine is a
+/// line nobody reads. Nothing else changes either way: the ids are what the
+/// job was planned from, and a firmware string is free text.
 pub fn firmware_disagrees(machine: &Machine, firmware: &str) -> bool {
     let squash = |s: &str| {
         s.chars()
@@ -129,7 +134,20 @@ pub fn firmware_disagrees(machine: &Machine, firmware: &str) -> bool {
             .map(|c| c.to_ascii_lowercase())
             .collect::<String>()
     };
-    !squash(firmware).starts_with(&squash(machine.name))
+    let said = squash(firmware);
+    let own = squash(machine.name);
+    if said.starts_with(&own) {
+        return false;
+    }
+    // The longest name in the table the firmware starts with is the machine
+    // it is claiming to be. One that this machine's own name also starts
+    // with ("Cameo", for a Cameo Pro Mk II) is the same claim spelt shorter.
+    Machine::ALL
+        .iter()
+        .map(|other| squash(other.name))
+        .filter(|name| said.starts_with(name.as_str()))
+        .max_by_key(String::len)
+        .is_some_and(|name| !own.starts_with(&name))
 }
 
 /// Initialise: the machine forgets any half-received command.
@@ -2820,7 +2838,10 @@ mod tests {
         assert!(!firmware_disagrees(p4, "Portrait 4 V1.05    "));
         assert!(firmware_disagrees(p3, "Portrait 4 V1.05    "));
         assert!(!firmware_disagrees(p3, "PORTRAIT3 V1.00"));
-        assert!(firmware_disagrees(p4, ""));
+        // A name the table does not hold is not a disagreement.
+        assert!(!firmware_disagrees(p4, ""));
+        let pro = Machine::find(0x0b4d, 0x1146).unwrap();
+        assert!(!firmware_disagrees(pro, "CAMEO PRO MARK2 V1.00"));
     }
 
     #[test]

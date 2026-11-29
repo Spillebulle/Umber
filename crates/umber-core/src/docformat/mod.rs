@@ -374,7 +374,12 @@ pub const MARKS_ATTR: &str = "umber-regmarks";
 ///
 /// It does not raise the version either. A build that ignores it draws and
 /// searches for 20 mm marks on a sheet printed with shorter ones, so its
-/// search fails and nothing is cut: a refusal, not a cut in the wrong place.
+/// search is expected to fail and cut nothing; nobody has tried that on a
+/// machine. **What an older build writes is the real cost**: it opens the
+/// document, drops this attribute at its next save, and the document comes
+/// back at 20 mm beside a sheet printed shorter. That is visible on the
+/// canvas, the marks are redrawn at 20 mm, and it is put right by the rail,
+/// which is why it was not thought worth refusing every older build the file.
 pub const MARK_LENGTH_ATTR: &str = "umber-regmark-mm";
 
 /// `<layer>` attribute naming the archive entry holding the layer's mask.

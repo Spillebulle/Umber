@@ -2395,7 +2395,9 @@ everything 0.1.12 changed.
   machine's width, not the mat's size: a blade is not sent past the sheet.
 - **`JobSettings::nudge` moves every point, in tenths of a millimetre, right
   and down.** It is applied after the area checks, so it cannot make a refused
-  job legal or a legal one refused, and the result is clamped to the area. It
+  job legal. A point it carries out of the area refuses the job with
+  `MovedOutside`. The first version clamped instead, which flattened the side
+  of any shape near the edge against the boundary with nothing said. It
   exists because the reference implementation's own README says some machines
   have an offset between the mark sensor and the knife that has to be
   measured and compensated, which Studio calls calibration. `MAX_NUDGE` is

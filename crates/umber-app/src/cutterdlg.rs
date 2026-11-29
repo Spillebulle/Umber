@@ -1030,7 +1030,8 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
     if (close || modal.should_close()) && !busy {
         ed.cutter.open = false;
     }
-    // The alignment is a preference, written once the rail is let go.
+    // The alignment is a preference. The file is written on the usual
+    // schedule, not here.
     if ed.cutter.nudge != nudge_before {
         crate::prefs::mark_dirty();
     }

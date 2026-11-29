@@ -272,7 +272,10 @@ impl Machine {
             PRO_MATS,
         ),
         Machine {
-            max_pressure: 40,
+            // The reference lets an Alpha's first pressure command reach 40
+            // and then sends a second that stops at 33, so 33 is what it
+            // leaves the machine at, and what Umber sends.
+            max_pressure: 33,
             ..row(
                 VENDOR_ALPHA,
                 0x0001,
@@ -284,7 +287,10 @@ impl Machine {
             )
         },
         Machine {
-            max_pressure: 40,
+            // The reference lets an Alpha's first pressure command reach 40
+            // and then sends a second that stops at 33, so 33 is what it
+            // leaves the machine at, and what Umber sends.
+            max_pressure: 33,
             ..row(
                 VENDOR_ALPHA,
                 0x0002,
@@ -305,6 +311,8 @@ impl Machine {
             CAMEO_MATS,
         ),
         row(VENDOR, 0x112b, "Cameo 2", Family::Older, 304.0, 3000.0, &[]),
+        // The reference adds a 9 mm left margin for this one when it cuts
+        // without marks, as a physical limit. Umber does not: untried.
         row(VENDOR, 0x1121, "Cameo", Family::Older, 304.0, 3000.0, &[]),
         Machine {
             // The one older machine whose AutoBlade the reference sets.
@@ -492,8 +500,7 @@ mod tests {
             assert_eq!(m.selects_tool(), two_tools, "{}", m.name);
             assert_eq!(!m.mats.is_empty(), mat, "{}", m.name);
             assert_eq!(m.max_speed, speed, "{}", m.name);
-            let alpha = m.vendor == VENDOR_ALPHA;
-            assert_eq!(m.max_pressure, if alpha { 40 } else { 33 }, "{}", m.name);
+            assert_eq!(m.max_pressure, 33, "{}", m.name);
             let autoblade = match m.family {
                 Family::Cameo4 | Family::Cameo3 => true,
                 Family::Older => m.name == "Portrait 2",

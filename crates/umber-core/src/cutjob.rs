@@ -60,9 +60,9 @@ pub struct JobSettings {
     pub role: PathRole,
     /// Whether the machine reads the registration marks first.
     pub use_marks: bool,
-    /// Blade or pen force, `1..=33`.
+    /// Blade or pen force, from 1 to the machine's `max_pressure`.
     pub pressure: u8,
-    /// `1..=10`.
+    /// From 1 to the machine's `max_speed`: 30 or 10.
     pub speed: u8,
     /// How many times every path is followed, `1..=5`.
     pub passes: u8,
@@ -157,6 +157,8 @@ pub enum JobRefusal {
     NoMarkSensor(&'static str),
     /// Marks were asked for and this document has none.
     NoMarks,
+    /// The alignment carries a path out of where the machine may cut.
+    MovedOutside,
     /// More points than one job may send.
     TooManyPoints,
 }
@@ -195,6 +197,10 @@ impl JobRefusal {
             }
             JobRefusal::NoMarks => {
                 "This document has no registration marks. Turn them on and print the sheet, or send without them."
+                    .to_string()
+            }
+            JobRefusal::MovedOutside => {
+                "With the cuts moved by Move right and Move down, a path would leave the area the machine can cut. Bring the two closer to zero, or move the path further in."
                     .to_string()
             }
             JobRefusal::TooManyPoints => format!(
@@ -353,18 +359,23 @@ pub fn plan(
         }
 
         // The nudge moves where the blade goes, after the paths have been
-        // judged where they were drawn: a calibration must not turn a job
-        // that fits into one that is refused.
+        // judged where they were drawn. A point it carries out of the area
+        // refuses the job. Clamping it instead was the first version, and it
+        // flattened the side of any shape near the edge against the boundary
+        // with nothing said: a sheet spoilt to avoid a sentence.
         let nudge = Vec2::new(f32::from(settings.nudge.0), f32::from(settings.nudge.1)) * 0.1;
         let mut units: Vec<(i64, i64)> = Vec::with_capacity(flat.len());
         for &p in &flat {
             let q = (p - origin + nudge) * UNITS_PER_MM;
+            let (uy, ux) = (q.y.round() as i64, q.x.round() as i64);
+            // One unit of grace, which is the rounding a point admitted on
+            // the edge tolerance is allowed below.
+            if uy < -1 || ux < -1 || uy > max_units.0 + 1 || ux > max_units.1 + 1 {
+                return Err(JobRefusal::MovedOutside);
+            }
             // Clamped because a point admitted on the edge tolerance can round
             // to one unit outside, and a blade is never sent past its media.
-            let u = (
-                (q.y.round() as i64).clamp(0, max_units.0),
-                (q.x.round() as i64).clamp(0, max_units.1),
-            );
+            let u = (uy.clamp(0, max_units.0), ux.clamp(0, max_units.1));
             if units.last() != Some(&u) {
                 units.push(u);
             }
@@ -500,8 +511,18 @@ impl Job {
                     cmds.push("FC0,1,1".to_string());
                 }
                 cmds.push("FE0,1".to_string());
+                // Corner sharpening, as the reference sends it with its own
+                // defaults: off for a pen, a tenth of a millimetre at each
+                // end of a corner for a blade.
                 if blade {
-                    cmds.extend(["FC0,1,1".to_string(), "FC18,1,1".to_string()]);
+                    cmds.extend([
+                        "FF1,0,1".to_string(),
+                        "FF1,1,1".to_string(),
+                        "FC0,1,1".to_string(),
+                        "FC18,1,1".to_string(),
+                    ]);
+                } else {
+                    cmds.extend(["FF0,0,1".to_string(), "FF0,0,1".to_string()]);
                 }
                 if let Some(d) = s.blade_depth() {
                     cmds.push(format!("TF{d},1"));
@@ -526,6 +547,8 @@ impl Job {
                     "FY1".to_string(),
                     "FN0".to_string(),
                     "TB50,0".to_string(),
+                    // The head is not lifted between paths.
+                    "FE0,0".to_string(),
                 ]);
             }
         }
@@ -1145,7 +1168,9 @@ mod tests {
         let job = super::plan(&[&sq], &cut(false), &a4(false), machine(0x112f)).unwrap();
         assert_eq!(
             job.setup_block(),
-            etx("TG1·FN0·TB50,0·\\0,0·Z5940,4200·J1·!5,1·FX10,1·FE0,1·FC0,1,1·FC18,1,1·")
+            etx(
+                "TG1·FN0·TB50,0·\\0,0·Z5940,4200·J1·!5,1·FX10,1·FE0,1·FF1,0,1·FF1,1,1·FC0,1,1·FC18,1,1·"
+            )
         );
         let pen = JobSettings {
             use_marks: false,
@@ -1154,7 +1179,10 @@ mod tests {
         let sq = square(PathRole::Plot, 20.0, 30.0);
         let job = super::plan(&[&sq], &pen, &a4(false), machine(0x112f)).unwrap();
         let setup = String::from_utf8(job.setup_block()).unwrap();
-        assert!(setup.ends_with("FC0,1,1\u{3}FE0,1\u{3}"), "{setup}");
+        assert!(
+            setup.ends_with("FC0,1,1\u{3}FE0,1\u{3}FF0,0,1\u{3}FF0,0,1\u{3}"),
+            "{setup}"
+        );
         assert_eq!(job.area_block(), None);
     }
 
@@ -1164,7 +1192,10 @@ mod tests {
         // sent once the marks have been found.
         let sq = square(PathRole::Cut, 20.0, 30.0);
         let job = super::plan(&[&sq], &cut(false), &a4(false), machine(0x112b)).unwrap();
-        assert_eq!(job.setup_block(), etx("FW300·!5·FX10·FC18·FY1·FN0·TB50,0·"));
+        assert_eq!(
+            job.setup_block(),
+            etx("FW300·!5·FX10·FC18·FY1·FN0·TB50,0·FE0,0·")
+        );
         assert_eq!(
             job.area_block(),
             Some(etx("\\0,0·Z5940,4200·L0·FE0,0·FF0,0,0·"))
@@ -1202,11 +1233,14 @@ mod tests {
         let job = super::plan(&[&sq], &depth, &page_mm(200, 280, false), machine(0x1132)).unwrap();
         assert_eq!(
             job.setup_block(),
-            etx("FW300·!5·FX10·FC18·J1·TF6,1·FY1·FN0·TB50,0·")
+            etx("FW300·!5·FX10·FC18·J1·TF6,1·FY1·FN0·TB50,0·FE0,0·")
         );
         // The first Portrait has no AutoBlade and is sent no depth.
         let job = super::plan(&[&sq], &depth, &page_mm(200, 280, false), machine(0x1123)).unwrap();
-        assert_eq!(job.setup_block(), etx("FW300·!5·FX10·FC18·FY1·FN0·TB50,0·"));
+        assert_eq!(
+            job.setup_block(),
+            etx("FW300·!5·FX10·FC18·FY1·FN0·TB50,0·FE0,0·")
+        );
     }
 
     #[test]
@@ -1242,15 +1276,25 @@ mod tests {
         assert_eq!(joined(&job), etx("M1010,770·D1010,1170·"));
         assert_eq!(job.setup_block(), plain.setup_block());
         assert_eq!(job.marks_block(), plain.marks_block());
-        // Past its bound it is read at the bound, and it never refuses a job
-        // or sends a point outside the area.
-        let edge = path(PathRole::Cut, false, &[(10.0, 10.0), (200.0, 10.0)]);
+        // Past its bound it is read at the bound: ten millimetres.
         let far = JobSettings {
-            nudge: (i16::MAX, i16::MIN),
+            nudge: (i16::MAX, i16::MAX),
             ..cut(true)
         };
-        let job = plan(&[&edge], &far, &a4(true)).unwrap();
-        assert_eq!(joined(&job), etx("M0,200·D0,3800·"));
+        let job = plan(&[&line], &far, &a4(true)).unwrap();
+        assert_eq!(joined(&job), etx("M1200,1000·D1200,1400·"));
+        // A path it would carry out of the area refuses the job. It is
+        // never flattened against the edge, which is a shape cut wrong.
+        let edge = path(PathRole::Cut, false, &[(10.0, 10.0), (200.0, 10.0)]);
+        assert!(plan(&[&edge], &cut(true), &a4(true)).is_ok());
+        for nudge in [(-1, 0), (0, -1), (100, 0)] {
+            let moved = JobSettings { nudge, ..cut(true) };
+            assert_eq!(
+                plan(&[&edge], &moved, &a4(true)).err(),
+                Some(JobRefusal::MovedOutside),
+                "{nudge:?}"
+            );
+        }
     }
 
     #[test]
@@ -1270,7 +1314,8 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(setup(alpha).contains("FX40,1\u{3}!30,1\u{3}"));
+        // An Alpha stops at 33 too: see its row.
+        assert!(setup(alpha).contains("FX33,1\u{3}!30,1\u{3}"));
         assert!(setup(machine(0x1137)).contains("FX33,1\u{3}!30,1\u{3}"));
         assert!(setup(machine(0x112f)).contains("!10,1\u{3}FX33,1\u{3}"));
         assert!(setup(machine(0x112b)).contains("!10\u{3}FX33\u{3}"));
@@ -1423,7 +1468,8 @@ mod tests {
                 JobRefusal::PageTooWide(..) => 6,
                 JobRefusal::NoMarkSensor(_) => 7,
                 JobRefusal::NoMarks => 8,
-                JobRefusal::TooManyPoints => 9,
+                JobRefusal::MovedOutside => 9,
+                JobRefusal::TooManyPoints => 10,
             }
         }
         let all = [
@@ -1436,6 +1482,7 @@ mod tests {
             JobRefusal::PageTooWide("Portrait 3", 203.0),
             JobRefusal::NoMarkSensor("Silhouette SD"),
             JobRefusal::NoMarks,
+            JobRefusal::MovedOutside,
             JobRefusal::TooManyPoints,
         ];
         let mut seen = std::collections::HashSet::new();
