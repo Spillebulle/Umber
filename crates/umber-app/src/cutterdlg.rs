@@ -780,6 +780,7 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
     if offered(ed.cutter.role).is_none() {
         ed.cutter.role = PathRole::Cut;
     }
+    let nudge_before = ed.cutter.nudge;
     let page = Page::of(&ed.doc);
     let marks_fit = page.marks.is_some();
     let doc_marks = ed.doc.marks;
@@ -1028,6 +1029,10 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
     // a running job: the dialog is the only thing on screen that can stop it.
     if (close || modal.should_close()) && !busy {
         ed.cutter.open = false;
+    }
+    // The alignment is a preference, written once the rail is let go.
+    if ed.cutter.nudge != nudge_before {
+        crate::prefs::mark_dirty();
     }
     if request.is_some() {
         ed.cutter_request = request;

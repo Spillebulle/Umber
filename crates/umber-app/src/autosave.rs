@@ -1125,11 +1125,11 @@ pub struct Candidate {
     pub size: UVec2,
     pub background: Background,
     pub dpi: f32,
-    /// Whether the document carries registration marks, snapshotted with the
+    /// The registration marks' length where the document carries them, snapshotted with the
     /// rest and written by `run_task` exactly as Save writes it: an autosave
     /// that dropped it would take the marks off the file five minutes after
     /// Save put them there.
-    pub marks: bool,
+    pub marks: Option<f32>,
     pub active_layer: usize,
     /// The lowest texture-array slice a baked effect may take —
     /// `Editor::effect_slot_base`'s number, taken here for the reason
@@ -2477,7 +2477,7 @@ fn snapshot(editor: &Editor, id: DocId) -> Option<Candidate> {
         size: doc.size,
         background: doc.background,
         dpi: doc.dpi,
-        marks: doc.marks,
+        marks: doc.saved_marks(),
         active_layer: layers.active_index(),
         // Snapshotted with everything else, and for the reason everything else
         // here is: the capture spans frames, so a layer added in between would
@@ -3141,7 +3141,7 @@ mod tests {
             size: UVec2::splat(8),
             background: Background::Transparent,
             dpi: 72.0,
-            marks: false,
+            marks: None,
             active_layer: 0,
             effect_base: 2,
             layers: vec![LayerMeta {
@@ -4244,7 +4244,7 @@ mod tests {
         let internal = scratch("marks-internal");
         let mut doc = candidate(Session::default().active_id(), "Untitled 1");
         doc.size = UVec2::ONE;
-        doc.marks = true;
+        doc.marks = Some(9.0);
         let ours = internal.join("Untitled 1-7777777777777778.ora");
 
         let reports = run_one_pixel(doc, Some(ours.clone()), None);
@@ -4255,6 +4255,11 @@ mod tests {
 
         let back = umber_core::docimport::import(&ours).expect("reopen the copy");
         assert!(back.document().marks, "an autosave dropped the marks");
+        assert_eq!(
+            back.document().mark_mm,
+            9.0,
+            "an autosave dropped the mark length"
+        );
 
         let _ = std::fs::remove_dir_all(&internal);
     }

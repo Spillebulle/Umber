@@ -1249,6 +1249,10 @@ pub struct Editor {
     /// frame, as `trace_requested` is, because a job has to settle the stroke,
     /// the float and a Path tool draft before the paths are read.
     pub cutter_request: Option<crate::cutterdlg::CutterRequest>,
+    /// Whether the registration marks' pop-up is up. Raised when the marks
+    /// are switched on and drawn by [`crate::marksdlg`]. It is a modal, so no
+    /// tab can be switched under it, which is what lets it live up here.
+    pub marks_popup: bool,
     /// Where the dockable modules are. Kept out of [`UiState`] so that stays
     /// `Copy`; it also has its own lifetime, being loaded from and saved to a
     /// config file rather than living only for the session.
@@ -1567,6 +1571,7 @@ impl Default for Editor {
             trace_requested: false,
             cutter: crate::cutterdlg::CutterForm::default(),
             cutter_request: None,
+            marks_popup: false,
             // Read here rather than in `app.rs` so the window-creation path,
             // which several things already contend over, stays untouched.
             layout: Layout::load_or_default(),
@@ -3451,6 +3456,7 @@ impl Editor {
     pub fn toggle_sheet_marks(&mut self) {
         if self.doc.marks {
             self.doc.marks = false;
+            self.marks_popup = false;
         } else if let Err(reason) = umber_core::sheet::Marks::for_document(&self.doc) {
             self.add_notice(Notice {
                 title: "No room for registration marks".to_string(),
@@ -3459,6 +3465,8 @@ impl Editor {
             return;
         } else {
             self.doc.marks = true;
+            // Switching them on is when their size is asked for.
+            self.marks_popup = true;
         }
         self.mark_modified();
     }

@@ -201,7 +201,7 @@ pub fn read(bytes: &[u8], progress: super::Progress<'_>) -> Result<ImportedDocum
         active: None,
         background: Background::Transparent,
         dpi: doc.dpi,
-        marks: false,
+        marks: None,
         history: None,
         warnings,
     })
@@ -986,7 +986,7 @@ fn flattened_fallback(
         active: None,
         background: Background::Transparent,
         dpi: None,
-        marks: false,
+        marks: None,
         history: None,
         warnings,
     })

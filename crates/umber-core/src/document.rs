@@ -135,6 +135,10 @@ pub struct Document {
     /// for a cutter. See [`crate::sheet`]. Not a pixel: the marks are drawn onto
     /// the page when it is made, never onto the canvas.
     pub marks: bool,
+    /// How long each arm of a registration mark is, in millimetres. Read
+    /// through [`crate::sheet::Marks`], which holds it inside what a machine
+    /// takes; it means nothing while `marks` is off.
+    pub mark_mm: f32,
 }
 
 impl Default for Document {
@@ -144,6 +148,7 @@ impl Default for Document {
             background: Background::default(),
             dpi: Self::DEFAULT_DPI,
             marks: false,
+            mark_mm: crate::sheet::ARM_MM,
         }
     }
 }
@@ -206,6 +211,21 @@ impl Document {
 
     pub fn with_marks(self, marks: bool) -> Self {
         Self { marks, ..self }
+    }
+
+    /// With registration marks whose arms are this long, held inside what a
+    /// machine takes.
+    pub fn with_mark_mm(self, mm: f32) -> Self {
+        Self {
+            mark_mm: crate::sheet::arm_within(mm),
+            ..self
+        }
+    }
+
+    /// What a file is told about the marks: their length where there are
+    /// any. The one expression both writers use.
+    pub fn saved_marks(&self) -> Option<f32> {
+        self.marks.then_some(crate::sheet::arm_within(self.mark_mm))
     }
 
     pub fn with_dpi(self, dpi: f32) -> Self {

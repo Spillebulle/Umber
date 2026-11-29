@@ -300,7 +300,9 @@ impl CanvasForm {
         let doc = self.document();
         match which {
             Dialog::New => doc,
-            Dialog::Settings => doc.with_marks(self.from.marks),
+            Dialog::Settings => doc
+                .with_marks(self.from.marks)
+                .with_mark_mm(self.from.mark_mm),
         }
     }
 

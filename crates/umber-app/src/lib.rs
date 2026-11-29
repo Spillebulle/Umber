@@ -60,6 +60,7 @@ mod logo;
 pub mod loupe;
 /// Lucide's path data, flattened into polylines. See [`icons`].
 mod lucide;
+mod marksdlg;
 mod palettelib;
 mod panels;
 /// Reading back what a panel drew. See its own docs: the walk was written

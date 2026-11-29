@@ -604,7 +604,7 @@ mod tests {
                 active: None,
                 background: umber_core::Background::Transparent,
                 dpi: None,
-                marks: false,
+                marks: None,
                 history: None,
                 warnings: Vec::new(),
             }))

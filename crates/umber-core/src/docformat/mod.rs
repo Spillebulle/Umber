@@ -11,7 +11,7 @@
 //!     active: 0,
 //!     background: umber_core::Background::WHITE,
 //!     dpi: 72.0,
-//!     marks: false,
+//!     marks: None,
 //!     merged: umber_core::docformat::Canvas::Held(&merged),
 //!     history: None,
 //! };
@@ -366,6 +366,16 @@ pub const VERSION_ATTR: &str = "umber-version";
 /// registration marks. It does not raise the version: it changes no pixel, and
 /// a build that ignores it merely does not offer the marks.
 pub const MARKS_ATTR: &str = "umber-regmarks";
+
+/// `<image>` attribute giving the length of the registration marks' arms in
+/// millimetres, written only beside [`MARKS_ATTR`] and only where it is not
+/// the 20 mm every earlier build drew. A file without it reads as 20 mm,
+/// which is what it was written with.
+///
+/// It does not raise the version either. A build that ignores it draws and
+/// searches for 20 mm marks on a sheet printed with shorter ones, so its
+/// search fails and nothing is cut: a refusal, not a cut in the wrong place.
+pub const MARK_LENGTH_ATTR: &str = "umber-regmark-mm";
 
 /// `<layer>` attribute naming the archive entry holding the layer's mask.
 ///
@@ -877,7 +887,7 @@ pub struct SaveDocument<'a> {
     pub dpi: f32,
     /// Whether the document carries registration marks, written as
     /// [`MARKS_ATTR`] on `<image>` and only when true.
-    pub marks: bool,
+    pub marks: Option<f32>,
     /// The flattened composite, straight-alpha sRGB, canvas-sized.
     ///
     /// Required by the specification, and supplied by the caller rather than
@@ -2037,7 +2047,7 @@ struct Entry {
 fn stack_xml(
     size: UVec2,
     dpi: f32,
-    marks: bool,
+    marks: Option<f32>,
     version: u32,
     saved_history: bool,
     layers: &[Entry],
@@ -2054,10 +2064,16 @@ fn stack_xml(
     } else {
         String::new()
     };
-    let marks = if marks {
-        format!(" {MARKS_ATTR}=\"1\"")
-    } else {
-        String::new()
+    let marks = match marks {
+        Some(mm) => {
+            let mm = crate::sheet::arm_within(mm);
+            if mm == crate::sheet::ARM_MM {
+                format!(" {MARKS_ATTR}=\"1\"")
+            } else {
+                format!(" {MARKS_ATTR}=\"1\" {MARK_LENGTH_ATTR}=\"{mm}\"")
+            }
+        }
+        None => String::new(),
     };
     let mut out = String::from("<?xml version='1.0' encoding='UTF-8'?>\n");
     out.push_str(&format!(
@@ -2586,7 +2602,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(px),
             history: None,
         })
@@ -2686,7 +2702,7 @@ mod tests {
                 active: 0,
                 background: Background::Transparent,
                 dpi: Document::DEFAULT_DPI,
-                marks: false,
+                marks: None,
                 merged: Canvas::Held(&px),
                 history: None,
             })
@@ -2816,7 +2832,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&px),
             history: None,
         })
@@ -2921,7 +2937,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(px),
             history: None,
         })
@@ -3189,7 +3205,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&px),
             history: None,
         })
@@ -3326,7 +3342,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&px),
             history: None,
         })
@@ -3425,7 +3441,7 @@ mod tests {
             active: 1,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&px),
             history: None,
         });
@@ -3479,7 +3495,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&px),
             history: None,
         })
@@ -3552,7 +3568,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&px),
             history: None,
         })
@@ -3624,7 +3640,7 @@ mod tests {
             active: 2,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&px),
             history: Some(saved),
         });
@@ -3721,7 +3737,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&px),
             history: Some(saved),
         })
@@ -3799,7 +3815,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&merged),
             history: None,
         });
@@ -3865,7 +3881,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         })
@@ -3986,7 +4002,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         })
@@ -4144,7 +4160,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         })
@@ -4280,7 +4296,7 @@ mod tests {
                 active: 0,
                 background: Background::Transparent,
                 dpi: Document::DEFAULT_DPI,
-                marks: false,
+                marks: None,
                 merged: Canvas::Held(&px),
                 history: None,
             })
@@ -4386,7 +4402,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         })
@@ -4440,7 +4456,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         })
@@ -4497,7 +4513,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: 72.0,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         })
@@ -4581,7 +4597,7 @@ mod tests {
             active: 0,
             background: Background::opaque(paper),
             dpi: 300.0,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         });
@@ -4619,7 +4635,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         })
@@ -4652,7 +4668,7 @@ mod tests {
             active: 0,
             background: Background::opaque(Color::from_srgb_u8(20, 120, 200, 255)),
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         })
@@ -4695,7 +4711,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: 150.0,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         })
@@ -4725,7 +4741,7 @@ mod tests {
             active: 0,
             background: Background::WHITE,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         });
@@ -4771,7 +4787,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&merged),
             history: None,
         });
@@ -4795,7 +4811,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&merged),
             history: None,
         });
@@ -4814,7 +4830,7 @@ mod tests {
             active: 1,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&painted),
             history: None,
         });
@@ -4842,7 +4858,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         };
@@ -4877,7 +4893,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         });
@@ -4885,6 +4901,10 @@ mod tests {
     }
 
     fn marked(marks: bool) -> (Vec<u8>, Vec<u8>) {
+        marked_at(marks.then_some(20.0))
+    }
+
+    fn marked_at(marks: Option<f32>) -> (Vec<u8>, Vec<u8>) {
         let size = UVec2::new(2, 2);
         let pixels = solid(size, [5, 5, 5, 255]);
         let layers = vec![layer("Ink", &pixels)];
@@ -4910,6 +4930,62 @@ mod tests {
         let (bytes, _) = marked(false);
         let back = docimport::read_openraster(&bytes).expect("read back");
         assert!(!back.document().marks);
+    }
+
+    #[test]
+    fn the_mark_length_survives_a_save_and_is_silent_at_twenty() {
+        // Twenty is what every earlier build drew, and is written as the
+        // flag alone, byte for byte what those builds wrote.
+        let (bytes, _) = marked_at(Some(20.0));
+        assert!(!read_stack_xml(&bytes).contains(MARK_LENGTH_ATTR));
+        assert_eq!(
+            docimport::read_openraster(&bytes)
+                .unwrap()
+                .document()
+                .mark_mm,
+            20.0
+        );
+        let (bytes, _) = marked_at(Some(8.5));
+        assert!(
+            read_stack_xml(&bytes)
+                .contains(&format!("{MARKS_ATTR}=\"1\" {MARK_LENGTH_ATTR}=\"8.5\"")),
+            "{}",
+            read_stack_xml(&bytes)
+        );
+        let back = docimport::read_openraster(&bytes).unwrap().document();
+        assert!(back.marks);
+        assert_eq!(back.mark_mm, 8.5);
+        // A length outside what a machine takes is written inside it.
+        let (bytes, _) = marked_at(Some(2.0));
+        assert_eq!(
+            docimport::read_openraster(&bytes)
+                .unwrap()
+                .document()
+                .mark_mm,
+            5.0
+        );
+        // And no marks writes no length.
+        let (bytes, _) = marked_at(None);
+        assert!(!read_stack_xml(&bytes).contains(MARK_LENGTH_ATTR));
+    }
+
+    #[test]
+    fn a_length_with_no_flag_or_a_length_that_is_not_a_number_is_not_marks() {
+        let (bytes, _) = marked_at(Some(8.0));
+        let rewrite = |from: &str, to: &str| {
+            let xml = read_stack_xml(&bytes).replace(from, to);
+            assert_ne!(xml, read_stack_xml(&bytes), "{from} was not in the file");
+            docimport::read_openraster(&with_entry(&bytes, "stack.xml", xml.into_bytes()))
+                .unwrap()
+                .document()
+        };
+        // The flag gone, the length left behind.
+        let doc = rewrite(&format!("{MARKS_ATTR}=\"1\" "), "");
+        assert!(!doc.marks);
+        // A length that is no number reads as the default.
+        let doc = rewrite("\"8\"", "\"long\"");
+        assert!(doc.marks);
+        assert_eq!(doc.mark_mm, 20.0);
     }
 
     #[test]
@@ -4940,7 +5016,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         })
@@ -4982,7 +5058,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         })
@@ -5035,7 +5111,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         })
@@ -5055,7 +5131,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&full),
             history: None,
         })
@@ -5221,7 +5297,7 @@ mod tests {
                 active: 0,
                 background: Background::Transparent,
                 dpi: Document::DEFAULT_DPI,
-                marks: false,
+                marks: None,
                 merged: Canvas::Held(&pixels),
                 history: None,
             },
@@ -5397,7 +5473,7 @@ mod tests {
                 active: 2,
                 background: Background::WHITE,
                 dpi: 300.0,
-                marks: false,
+                marks: None,
                 merged: match deferred {
                     true => Canvas::Deferred,
                     false => Canvas::Held(&self.merged),
@@ -5695,7 +5771,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&pixels),
             history: None,
         };
@@ -5965,7 +6041,7 @@ mod tests {
             active: 0,
             background: Background::Transparent,
             dpi: Document::DEFAULT_DPI,
-            marks: false,
+            marks: None,
             merged: Canvas::Held(&px),
             history: None,
         })

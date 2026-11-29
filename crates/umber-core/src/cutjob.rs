@@ -257,6 +257,8 @@ pub struct Job {
     media: (i64, i64),
     /// The span between the marks in machine units, `(y, x)`, where marks are used.
     span: Option<(i64, i64)>,
+    /// The marks' arm length and line thickness in machine units, as printed.
+    mark: (i64, i64),
     /// Each path's points in machine units, `(y, x)`, consecutive ones distinct.
     paths: Vec<Vec<(i64, i64)>>,
     length_mm: f32,
@@ -415,6 +417,13 @@ pub fn plan(
                 (m.span.x * UNITS_PER_MM).round() as i64,
             )
         }),
+        mark: match &marks {
+            Some(m) => (
+                (m.arm * UNITS_PER_MM).round() as i64,
+                (m.stroke() * UNITS_PER_MM).round() as i64,
+            ),
+            None => (0, 0),
+        },
         paths,
         length_mm,
     })
@@ -567,12 +576,15 @@ impl Job {
     /// tells the machine how far apart they are. `None` for a job without marks.
     pub fn marks_block(&self) -> Option<Vec<u8>> {
         let (y, x) = self.span?;
+        // What was printed, which is the sheet's to say: a search for marks
+        // of another length than the ones on the paper is a search that fails.
+        let (arm, stroke) = self.mark;
         let mut out = Vec::new();
         for c in [
             "TB99".to_string(),
             "TB52,2".to_string(),
-            "TB51,400".to_string(),
-            "TB53,10".to_string(),
+            format!("TB51,{arm}"),
+            format!("TB53,{stroke}"),
             "TB55,1".to_string(),
             format!("TB123,{y},{x},0,0"),
         ] {
@@ -1195,6 +1207,25 @@ mod tests {
         // The first Portrait has no AutoBlade and is sent no depth.
         let job = super::plan(&[&sq], &depth, &page_mm(200, 280, false), machine(0x1123)).unwrap();
         assert_eq!(job.setup_block(), etx("FW300·!5·FX10·FC18·FY1·FN0·TB50,0·"));
+    }
+
+    #[test]
+    fn the_machine_is_told_the_marks_that_were_printed() {
+        let sq = square(PathRole::Cut, 40.0, 50.0);
+        let job = plan(&[&sq], &cut(true), &a4(true)).unwrap();
+        assert_eq!(
+            job.marks_block().unwrap(),
+            etx("TB99·TB52,2·TB51,400·TB53,10·TB55,1·TB123,5540,3800,0,0·")
+        );
+        // Eight millimetre marks, drawn a millimetre thick.
+        let mut doc = Document::new(210, 297).with_marks(true);
+        doc.dpi = 25.4;
+        doc.mark_mm = 8.0;
+        let job = plan(&[&sq], &cut(true), &Page::of(&doc)).unwrap();
+        assert_eq!(
+            job.marks_block().unwrap(),
+            etx("TB99·TB52,2·TB51,160·TB53,20·TB55,1·TB123,5540,3800,0,0·")
+        );
     }
 
     #[test]

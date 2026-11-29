@@ -26,10 +26,35 @@ use crate::document::{Document, sane_dpi};
 pub const INSET_MM: f32 = 10.0;
 /// Side of the square mark.
 pub const SQUARE_MM: f32 = 5.0;
-/// Length of each arm of an L.
+/// Length of each arm of an L where nobody has said otherwise, which is
+/// Silhouette Studio's own default.
 pub const ARM_MM: f32 = 20.0;
-/// Thickness of an arm.
+/// The shortest and the longest an arm may be.
+///
+/// **Graphtec's figures, because Silhouette publishes none.** The machines
+/// are Graphtec's underneath, and the CE5000's manual gives a mark length of
+/// 5 to 20 mm and a line 0.3 to 1.0 mm thick. People who have shortened them
+/// report 5 mm as failing sometimes and 8 to 10 mm as working, so the short
+/// end is the machine's limit and not a recommendation.
+pub const ARM_MIN_MM: f32 = 5.0;
+pub const ARM_MAX_MM: f32 = ARM_MM;
+/// Thickness of an arm at full length.
 pub const STROKE_MM: f32 = 0.5;
+/// Thickness of an arm shorter than [`THICK_BELOW_MM`]: a short mark gives
+/// the sensor less to find, and a thicker line is what those who have
+/// shortened theirs advise. Where the line changes is Umber's own judgement.
+pub const THICK_STROKE_MM: f32 = 1.0;
+pub const THICK_BELOW_MM: f32 = 12.0;
+
+/// A mark length a file or a rail asked for, as one the machine takes. Not
+/// a number at all reads as the default.
+pub fn arm_within(mm: f32) -> f32 {
+    if mm.is_nan() {
+        ARM_MM
+    } else {
+        mm.clamp(ARM_MIN_MM, ARM_MAX_MM)
+    }
+}
 /// Smallest span the machine will search for marks across.
 pub const MIN_SPAN_MM: f32 = 60.0;
 
@@ -83,6 +108,11 @@ pub struct Marks {
     pub page: Vec2,
     /// Distance between the marks, which is what the machine is told.
     pub span: Vec2,
+    /// Length of each arm of an L, within [`ARM_MIN_MM`] and [`ARM_MAX_MM`].
+    /// The overlay, the print sheet and the cut job all read this one figure,
+    /// because a sheet printed at one length and searched for at another is
+    /// a search that fails.
+    pub arm: f32,
 }
 
 impl Marks {
@@ -96,12 +126,31 @@ impl Marks {
         Ok(Marks {
             page: Vec2::new(width_mm, height_mm),
             span,
+            arm: ARM_MM,
         })
+    }
+
+    /// These marks with arms of another length.
+    pub fn with_arm(self, mm: f32) -> Marks {
+        Marks {
+            arm: arm_within(mm),
+            ..self
+        }
     }
 
     pub fn for_document(doc: &Document) -> Result<Marks, NoMarks> {
         let mm = mm_per_pixel(doc.dpi);
         Marks::for_page(doc.size.x as f32 * mm, doc.size.y as f32 * mm)
+            .map(|m| m.with_arm(doc.mark_mm))
+    }
+
+    /// How thick the arms are drawn, which is also what the machine is told.
+    pub fn stroke(&self) -> f32 {
+        if self.arm < THICK_BELOW_MM {
+            THICK_STROKE_MM
+        } else {
+            STROKE_MM
+        }
     }
 
     pub fn origin(&self) -> Vec2 {
@@ -116,30 +165,32 @@ impl Marks {
     /// left, each a filled rectangle.
     pub fn fills(&self) -> [RectMm; 5] {
         let area = self.cut_area();
+        let (arm, stroke) = (self.arm, self.stroke());
         let o = area.min;
         let square = RectMm::new(o, o + Vec2::splat(SQUARE_MM));
 
         // Top right: arms run left and down from the corner.
         let c = Vec2::new(area.max.x, area.min.y);
-        let tr_across = RectMm::new(c + Vec2::new(-ARM_MM, 0.0), c + Vec2::new(0.0, STROKE_MM));
-        let tr_down = RectMm::new(c + Vec2::new(-STROKE_MM, 0.0), c + Vec2::new(0.0, ARM_MM));
+        let tr_across = RectMm::new(c + Vec2::new(-arm, 0.0), c + Vec2::new(0.0, stroke));
+        let tr_down = RectMm::new(c + Vec2::new(-stroke, 0.0), c + Vec2::new(0.0, arm));
 
         // Bottom left: arms run right and up from the corner.
         let c = Vec2::new(area.min.x, area.max.y);
-        let bl_across = RectMm::new(c + Vec2::new(0.0, -STROKE_MM), c + Vec2::new(ARM_MM, 0.0));
-        let bl_up = RectMm::new(c + Vec2::new(0.0, -ARM_MM), c + Vec2::new(STROKE_MM, 0.0));
+        let bl_across = RectMm::new(c + Vec2::new(0.0, -stroke), c + Vec2::new(arm, 0.0));
+        let bl_up = RectMm::new(c + Vec2::new(0.0, -arm), c + Vec2::new(stroke, 0.0));
 
         [square, tr_across, tr_down, bl_across, bl_up]
     }
 
     /// Squares around the three marked corners that artwork must stay out of,
-    /// because the sensor reads anything dark there as part of the mark.
+    /// because the sensor reads anything dark there as part of the mark. Each
+    /// is as large as the arms are long, so shorter marks give room back.
     pub fn keep_clear(&self) -> [RectMm; 3] {
         let area = self.cut_area();
-        let side = Vec2::splat(ARM_MM);
+        let side = Vec2::splat(self.arm);
         let top_left = area.min;
-        let top_right = Vec2::new(area.max.x - ARM_MM, area.min.y);
-        let bottom_left = Vec2::new(area.min.x, area.max.y - ARM_MM);
+        let top_right = Vec2::new(area.max.x - self.arm, area.min.y);
+        let bottom_left = Vec2::new(area.min.x, area.max.y - self.arm);
         [top_left, top_right, bottom_left].map(|min| RectMm::new(min, min + side))
     }
 }
@@ -235,5 +286,49 @@ mod tests {
         let s = NoMarks::TooSmall.sentence();
         assert!(!s.is_empty());
         assert!(!s.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn shorter_marks_are_drawn_shorter_and_thicker_and_free_the_corners() {
+        let m = a4().with_arm(8.0);
+        assert_eq!(m.arm, 8.0);
+        assert_eq!(m.stroke(), 1.0);
+        let f = m.fills();
+        // The square does not change, and the span does not either: the
+        // corners the machine aims at are where they were.
+        assert_eq!(f[0], a4().fills()[0]);
+        assert_eq!(m.span, a4().span);
+        let size = |r: &RectMm| {
+            let d = r.max - r.min;
+            (d.x.max(d.y), d.x.min(d.y))
+        };
+        for arm in &f[1..] {
+            assert_eq!(size(arm), (8.0, 1.0));
+        }
+        for q in m.keep_clear() {
+            assert_eq!(q.max - q.min, Vec2::splat(8.0));
+        }
+        for fill in f {
+            assert!(m.keep_clear().iter().any(|q| q.contains(&fill)));
+        }
+        // The line thickens just under twelve millimetres.
+        assert_eq!(a4().with_arm(12.0).stroke(), 0.5);
+        assert_eq!(a4().with_arm(11.9).stroke(), 1.0);
+    }
+
+    #[test]
+    fn a_mark_length_is_held_inside_what_the_machine_takes() {
+        assert_eq!(arm_within(2.0), 5.0);
+        assert_eq!(arm_within(40.0), 20.0);
+        assert_eq!(arm_within(f32::NAN), 20.0);
+        assert_eq!(arm_within(f32::INFINITY), 20.0);
+        assert_eq!(arm_within(f32::NEG_INFINITY), 5.0);
+        assert_eq!(a4().arm, 20.0);
+        let mut doc = Document::new(2480, 3508).with_marks(true);
+        doc.dpi = 300.0;
+        doc.mark_mm = 9.0;
+        assert_eq!(Marks::for_document(&doc).unwrap().arm, 9.0);
+        doc.mark_mm = 1.0;
+        assert_eq!(Marks::for_document(&doc).unwrap().arm, 5.0);
     }
 }
