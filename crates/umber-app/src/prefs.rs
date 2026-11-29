@@ -190,6 +190,11 @@ pub struct Prefs {
     /// The Alt brush-size drag anchors the circle's edge under the pointer.
     /// See [`crate::editor::UiState::resize_from_edge`]. Absent reads as off.
     pub resize_from_edge: bool,
+    /// How far the cutter dialog moves every cut, right and down, in tenths
+    /// of a millimetre. See [`crate::cutterdlg::CutterForm::nudge`]. It
+    /// describes the machine on the desk, so it is kept here rather than
+    /// asked for again every run. Absent reads as no move.
+    pub cutter_nudge: (i16, i16),
     /// A directory of the user's own fonts, scanned beside the machine's own.
     ///
     /// The third of `umber_core::fonts`' three sources, and the one somebody
@@ -253,6 +258,7 @@ impl Default for Prefs {
             text_own_layer: true,
             resize_needs_press: false,
             resize_from_edge: false,
+            cutter_nudge: (0, 0),
             font_folder: None,
             // Exactly what every build before the setting existed held, so a
             // missing or older preferences file changes nobody's behaviour.
@@ -460,6 +466,14 @@ pub fn to_text(prefs: &Prefs) -> String {
         prefs.resize_needs_press
     ));
     out.push_str(&format!("resize_from_edge = {}\n", prefs.resize_from_edge));
+    // Written only where it is set, so a file from somebody with no cutter is
+    // byte for byte what it was before this key existed.
+    if prefs.cutter_nudge != (0, 0) {
+        out.push_str(&format!(
+            "cutter_nudge = {} {}\n",
+            prefs.cutter_nudge.0, prefs.cutter_nudge.1
+        ));
+    }
     // Written only when there is one, so a preferences file from a session that
     // never set it is byte for byte what it was before this key existed.
     if let Some(folder) = &prefs.font_folder {
@@ -613,6 +627,16 @@ pub fn from_text(text: &str) -> Prefs {
             "resize_from_edge" => {
                 if let Some(v) = parse_bool(value) {
                     prefs.resize_from_edge = v;
+                }
+            }
+            "cutter_nudge" => {
+                // Two whole numbers or nothing: half a calibration is a cut
+                // moved one way and not the other.
+                let mut parts = value.split_whitespace().map(str::parse::<i16>);
+                if let (Some(Ok(x)), Some(Ok(y)), None) = (parts.next(), parts.next(), parts.next())
+                {
+                    let bound = umber_core::cutjob::MAX_NUDGE;
+                    prefs.cutter_nudge = (x.clamp(-bound, bound), y.clamp(-bound, bound));
                 }
             }
             // Taken verbatim, and deliberately not checked for existence here:
@@ -877,6 +901,7 @@ pub fn capture(ctx: &egui::Context, ed: &Editor) -> Prefs {
         text_own_layer: ed.ui.text_own_layer,
         resize_needs_press: ed.ui.resize_needs_press,
         resize_from_edge: ed.ui.resize_from_edge,
+        cutter_nudge: ed.cutter.nudge,
         font_folder: ed.font_folder.clone(),
         // Read off the live history, like every other value here is read off
         // the thing that uses it, so the file cannot come to disagree with what
@@ -961,6 +986,7 @@ pub fn apply(prefs: &Prefs, ctx: &egui::Context, ed: &mut Editor) {
     ed.ui.text_own_layer = prefs.text_own_layer;
     ed.ui.resize_needs_press = prefs.resize_needs_press;
     ed.ui.resize_from_edge = prefs.resize_from_edge;
+    ed.cutter.nudge = prefs.cutter_nudge;
     set_font_folder(ed, prefs.font_folder.clone());
     set_undo_budget(ed, prefs.undo_budget_mb);
     ed.autosave.enabled = prefs.autosave;
@@ -1136,6 +1162,37 @@ mod tests {
     /// the editor and back. Both ship **off**, so each is switched on here —
     /// a file that never wrote the key reads back as `false`, and asserting
     /// the default would pass having tested nothing.
+    #[test]
+    fn the_cutter_alignment_survives_a_restart_and_is_silent_when_unset() {
+        let _serial = prefs_lock();
+        assert!(!to_text(&Prefs::default()).contains("cutter_nudge"));
+        let prefs = Prefs {
+            cutter_nudge: (-12, 7),
+            ..Prefs::default()
+        };
+        let text = to_text(&prefs);
+        assert!(text.contains("cutter_nudge = -12 7\n"), "{text}");
+        assert_eq!(from_text(&text).cutter_nudge, (-12, 7));
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        apply(&from_text(&text), &ctx, &mut editor);
+        assert_eq!(editor.cutter.nudge, (-12, 7));
+        assert_eq!(capture(&ctx, &editor).cutter_nudge, (-12, 7));
+        // Half a figure, a word, or a third number is nothing; a figure past
+        // the bound is read at it.
+        for bad in [
+            "cutter_nudge = 5\n",
+            "cutter_nudge = a b\n",
+            "cutter_nudge = 1 2 3\n",
+        ] {
+            assert_eq!(from_text(bad).cutter_nudge, (0, 0), "{bad}");
+        }
+        assert_eq!(
+            from_text("cutter_nudge = 9999 -9999\n").cutter_nudge,
+            (100, -100)
+        );
+    }
+
     #[test]
     fn the_brush_resize_preferences_survive_a_restart() {
         let _serial = prefs_lock();
@@ -1564,6 +1621,7 @@ mod tests {
             // off.
             resize_needs_press: true,
             resize_from_edge: true,
+            cutter_nudge: (-8, 15),
             font_folder: Some(PathBuf::from("/home/painter/type/My Foundry")),
             undo_budget_mb: 1024,
             autosave: false,
@@ -1598,6 +1656,7 @@ mod tests {
         assert_eq!(back.text_own_layer, prefs.text_own_layer);
         assert_eq!(back.resize_needs_press, prefs.resize_needs_press);
         assert_eq!(back.resize_from_edge, prefs.resize_from_edge);
+        assert_eq!(back.cutter_nudge, prefs.cutter_nudge);
         // A path with a space in it, because the file is `key = value` split on
         // the first `=` and a folder somebody actually has is not one word.
         assert_eq!(back.font_folder, prefs.font_folder);
