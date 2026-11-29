@@ -2405,6 +2405,20 @@ everything 0.1.12 changed.
   1 mm too far right wants Move right at -1.0. It is one figure for both roles,
   kept in the preferences as `cutter_nudge` (written only when set) because it
   describes the machine on the desk, and the log header states it.
+- **`JobSettings::lean` is the correction the first real cut actually
+  needed.** The artist's Portrait 4 cut right at the top of the sheet and
+  further to the right the further down it went. That is a lean, not a slide,
+  and the nudge cannot correct it. `lean` is tenths of a millimetre to the
+  right per 100 mm below the top of the cut area as drawn (`MAX_LEAN` is 5 mm
+  per 100 mm), added to x beside the nudge and refused by the same
+  `MovedOutside`. It is "Lean right" in the dialog and `cutter_lean` in the
+  preferences. **Why the machine leans is not known.** The marks are drawn
+  where the reference draws them to within a quarter of a millimetre, the
+  search answered found, and a machine that reads three marks is expected to
+  correct a crooked sheet by itself. The candidates are the wrong mat 0.1.11
+  declared, the sheet creeping sideways as it feeds, and a machine that sets
+  only the origin from the marks. The rail corrects the symptom whichever it
+  is, as long as it repeats from sheet to sheet, which nobody has checked.
 - **The blade depth is `TF<d>,1`, last in the setup, and only for a cut.**
   `JobSettings::depth` is `None` by default and then the setup block is byte
   for byte what it was before the field existed; `Some(d)` is clamped to

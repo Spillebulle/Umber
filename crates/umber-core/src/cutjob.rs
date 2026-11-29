@@ -83,10 +83,24 @@ pub struct JobSettings {
     /// Silhouette Studio calls it calibration. The first cut on a Portrait 4
     /// landed to the right of its print. Zero is the exact identity.
     pub nudge: (i16, i16),
+    /// How far a cut is moved to the right for every 100 mm it lies below
+    /// the top of the cut area, in tenths of a millimetre, within
+    /// [`MAX_LEAN`]. Negative leans left.
+    ///
+    /// This is what the first real cut asked for. On a Portrait 4 the cut
+    /// was right at the top of the sheet and further to the right the
+    /// further down it went, which no single move corrects: it is a lean,
+    /// and the nudge above is a slide. Why the machine leans is not known.
+    /// Zero is the exact identity.
+    pub lean: i16,
 }
 
 /// The furthest a job may be nudged either way, in tenths of a millimetre.
 pub const MAX_NUDGE: i16 = 100;
+
+/// The most a job may lean either way: 5 mm for every 100 mm down, in tenths
+/// of a millimetre.
+pub const MAX_LEAN: i16 = 50;
 
 impl JobSettings {
     /// The starting point for a role: a blade presses harder and moves slower
@@ -106,6 +120,7 @@ impl JobSettings {
             mat: true,
             depth: None,
             nudge: (0, 0),
+            lean: 0,
         }
     }
 
@@ -129,6 +144,7 @@ impl JobSettings {
                 self.nudge.0.clamp(-MAX_NUDGE, MAX_NUDGE),
                 self.nudge.1.clamp(-MAX_NUDGE, MAX_NUDGE),
             ),
+            lean: self.lean.clamp(-MAX_LEAN, MAX_LEAN),
             // A machine whose blade is not set from here is not sent a depth.
             depth: if machine.autoblade {
                 self.depth.map(|d| d.min(10))
@@ -200,7 +216,7 @@ impl JobRefusal {
                     .to_string()
             }
             JobRefusal::MovedOutside => {
-                "With the cuts moved by Move right and Move down, a path would leave the area the machine can cut. Bring the two closer to zero, or move the path further in."
+                "With the cuts moved by the alignment, a path would leave the area the machine can cut. Bring Move right, Move down and Lean right closer to zero, or move the path further in."
                     .to_string()
             }
             JobRefusal::TooManyPoints => format!(
@@ -364,9 +380,14 @@ pub fn plan(
         // flattened the side of any shape near the edge against the boundary
         // with nothing said: a sheet spoilt to avoid a sentence.
         let nudge = Vec2::new(f32::from(settings.nudge.0), f32::from(settings.nudge.1)) * 0.1;
+        // Millimetres to the right for each millimetre down. Measured from
+        // the top of the area as drawn, so the top row never moves and the
+        // nudge does not change how far anything leans.
+        let lean = f32::from(settings.lean) * 0.1 / 100.0;
         let mut units: Vec<(i64, i64)> = Vec::with_capacity(flat.len());
         for &p in &flat {
-            let q = (p - origin + nudge) * UNITS_PER_MM;
+            let drawn = p - origin;
+            let q = (drawn + nudge + Vec2::new(drawn.y * lean, 0.0)) * UNITS_PER_MM;
             let (uy, ux) = (q.y.round() as i64, q.x.round() as i64);
             // One unit of grace, which is the rounding a point admitted on
             // the edge tolerance is allowed below.
@@ -1259,6 +1280,51 @@ mod tests {
         assert_eq!(
             job.marks_block().unwrap(),
             etx("TB99·TB52,2·TB51,160·TB53,20·TB55,1·TB123,5540,3800,0,0·")
+        );
+    }
+
+    #[test]
+    fn a_lean_moves_a_cut_further_the_further_down_it_is() {
+        // Down the sheet from the top mark: 0, 100 and 200 mm below it.
+        let line = path(
+            PathRole::Cut,
+            false,
+            &[(50.0, 10.0), (50.0, 110.0), (50.0, 210.0)],
+        );
+        let plain = plan(&[&line], &cut(true), &a4(true)).unwrap();
+        assert_eq!(joined(&plain), etx("M0,800·D2000,800·D4000,800·"));
+        // One millimetre left for every 100 mm down: twenty units, then forty.
+        let leant = JobSettings {
+            lean: -10,
+            ..cut(true)
+        };
+        let job = plan(&[&line], &leant, &a4(true)).unwrap();
+        assert_eq!(joined(&job), etx("M0,800·D2000,780·D4000,760·"));
+        assert_eq!(job.setup_block(), plain.setup_block());
+        assert_eq!(job.marks_block(), plain.marks_block());
+        // It adds to the nudge and the top row moves by the nudge alone.
+        let both = JobSettings {
+            lean: 10,
+            nudge: (5, 0),
+            ..cut(true)
+        };
+        let job = plan(&[&line], &both, &a4(true)).unwrap();
+        assert_eq!(joined(&job), etx("M0,810·D2000,830·D4000,850·"));
+        // Past its bound it is read at the bound, and a point it carries out
+        // of the area refuses the job as a nudge does.
+        let far = JobSettings {
+            lean: i16::MAX,
+            ..cut(true)
+        };
+        assert_eq!(far.clamped(&Machine::PORTRAIT_3).lean, MAX_LEAN);
+        let edge = path(PathRole::Cut, false, &[(10.0, 10.0), (10.0, 200.0)]);
+        let left = JobSettings {
+            lean: -10,
+            ..cut(true)
+        };
+        assert_eq!(
+            plan(&[&edge], &left, &a4(true)).err(),
+            Some(JobRefusal::MovedOutside)
         );
     }
 

@@ -241,7 +241,8 @@ cutting mat, and send. **Check connection** asks the cutter who it is without
 moving anything. Close Silhouette Studio while Umber uses the machine.
 
 If the cuts land a little to one side of the print, **Move right** and
-**Move down** shift every cut to match. Umber remembers them.
+**Move down** shift every cut to match. If they are right at the top and drift
+off lower down, **Lean right** corrects that. Umber remembers all three.
 
 | Family | Machines |
 |---|---|

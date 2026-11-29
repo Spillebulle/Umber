@@ -195,6 +195,9 @@ pub struct Prefs {
     /// describes the machine on the desk, so it is kept here rather than
     /// asked for again every run. Absent reads as no move.
     pub cutter_nudge: (i16, i16),
+    /// How far the cutter dialog leans every cut to the right per 100 mm
+    /// down, in tenths of a millimetre. Absent reads as no lean.
+    pub cutter_lean: i16,
     /// A directory of the user's own fonts, scanned beside the machine's own.
     ///
     /// The third of `umber_core::fonts`' three sources, and the one somebody
@@ -259,6 +262,7 @@ impl Default for Prefs {
             resize_needs_press: false,
             resize_from_edge: false,
             cutter_nudge: (0, 0),
+            cutter_lean: 0,
             font_folder: None,
             // Exactly what every build before the setting existed held, so a
             // missing or older preferences file changes nobody's behaviour.
@@ -474,6 +478,13 @@ pub fn to_text(prefs: &Prefs) -> String {
             prefs.cutter_nudge.0, prefs.cutter_nudge.1
         ));
     }
+    if prefs.cutter_lean != 0 {
+        out.push_str(&format!(
+            "cutter_lean = {}
+",
+            prefs.cutter_lean
+        ));
+    }
     // Written only when there is one, so a preferences file from a session that
     // never set it is byte for byte what it was before this key existed.
     if let Some(folder) = &prefs.font_folder {
@@ -627,6 +638,12 @@ pub fn from_text(text: &str) -> Prefs {
             "resize_from_edge" => {
                 if let Some(v) = parse_bool(value) {
                     prefs.resize_from_edge = v;
+                }
+            }
+            "cutter_lean" => {
+                if let Ok(v) = value.trim().parse::<i16>() {
+                    let bound = umber_core::cutjob::MAX_LEAN;
+                    prefs.cutter_lean = v.clamp(-bound, bound);
                 }
             }
             "cutter_nudge" => {
@@ -902,6 +919,7 @@ pub fn capture(ctx: &egui::Context, ed: &Editor) -> Prefs {
         resize_needs_press: ed.ui.resize_needs_press,
         resize_from_edge: ed.ui.resize_from_edge,
         cutter_nudge: ed.cutter.nudge,
+        cutter_lean: ed.cutter.lean,
         font_folder: ed.font_folder.clone(),
         // Read off the live history, like every other value here is read off
         // the thing that uses it, so the file cannot come to disagree with what
@@ -987,6 +1005,7 @@ pub fn apply(prefs: &Prefs, ctx: &egui::Context, ed: &mut Editor) {
     ed.ui.resize_needs_press = prefs.resize_needs_press;
     ed.ui.resize_from_edge = prefs.resize_from_edge;
     ed.cutter.nudge = prefs.cutter_nudge;
+    ed.cutter.lean = prefs.cutter_lean;
     set_font_folder(ed, prefs.font_folder.clone());
     set_undo_budget(ed, prefs.undo_budget_mb);
     ed.autosave.enabled = prefs.autosave;
@@ -1166,6 +1185,15 @@ mod tests {
     fn the_cutter_alignment_survives_a_restart_and_is_silent_when_unset() {
         let _serial = prefs_lock();
         assert!(!to_text(&Prefs::default()).contains("cutter_nudge"));
+        assert!(!to_text(&Prefs::default()).contains("cutter_lean"));
+        let leant = Prefs {
+            cutter_lean: -8,
+            ..Prefs::default()
+        };
+        assert!(to_text(&leant).contains("cutter_lean = -8\n"));
+        assert_eq!(from_text(&to_text(&leant)).cutter_lean, -8);
+        assert_eq!(from_text("cutter_lean = 999\n").cutter_lean, 50);
+        assert_eq!(from_text("cutter_lean = x\n").cutter_lean, 0);
         let prefs = Prefs {
             cutter_nudge: (-12, 7),
             ..Prefs::default()
@@ -1622,6 +1650,7 @@ mod tests {
             resize_needs_press: true,
             resize_from_edge: true,
             cutter_nudge: (-8, 15),
+            cutter_lean: -4,
             font_folder: Some(PathBuf::from("/home/painter/type/My Foundry")),
             undo_budget_mb: 1024,
             autosave: false,
@@ -1657,6 +1686,7 @@ mod tests {
         assert_eq!(back.resize_needs_press, prefs.resize_needs_press);
         assert_eq!(back.resize_from_edge, prefs.resize_from_edge);
         assert_eq!(back.cutter_nudge, prefs.cutter_nudge);
+        assert_eq!(back.cutter_lean, prefs.cutter_lean);
         // A path with a space in it, because the file is `key = value` split on
         // the first `=` and a folder somebody actually has is not one word.
         assert_eq!(back.font_folder, prefs.font_folder);

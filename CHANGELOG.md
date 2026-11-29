@@ -30,6 +30,11 @@ with the print, and the registration marks can be made shorter.
   by up to 10 mm. If a cut lands 1 mm too far right, set Move right to -1.0.
   Umber remembers the figures, because they belong to the machine. A cut that
   the move would push off the sheet is refused, not bent.
+- **Lean right.** A third rail for a cut that is right at the top of the sheet
+  and drifts sideways lower down, which is what the first real cut did. It
+  moves each cut a little further the further down the sheet it lies. Measure
+  how far off the cut is 100 mm below the top marks. If it is 1 mm too far
+  right there, set Lean right to -1.0.
 - **Registration marks from 5 to 20 mm.** Switching the marks on opens a small
   box with one rail for their length. Shorter marks leave more room for
   artwork. Marks under 12 mm are printed with a thicker line. The length is
@@ -43,9 +48,9 @@ with the print, and the registration marks can be made shorter.
 
 ### Not yet
 
-- A Portrait 4 cut too far to the right with 0.1.11. The mat was wrong and is
-  fixed, but nobody knows yet whether that was the cause. If it still cuts to
-  one side, Move right and Move down correct it.
+- A Portrait 4 cut too far to the right with 0.1.11, and further off the
+  further down the sheet. The mat was wrong and is fixed, but nobody knows yet
+  whether that was the cause. If it still drifts, Lean right corrects it.
 - A print that came out slightly larger or smaller than 100% is not corrected.
   Its cuts drift further off across the sheet, and the rails cannot fix that.
 - Print the sheet again after changing the mark length.

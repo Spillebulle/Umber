@@ -60,6 +60,11 @@ const NO_MAT_COMMAND: &str = "This model is not told about a mat.";
 const NO_SENSOR: &str = "This model does not read registration marks.";
 const ALIGN: &str = "If a cut lands beside the print, move it here. A cut that landed 1 mm too far \
                      right wants Move right at -1.0.";
+const LEAN: &str = "If the cut is right at the top of the sheet and drifts further off lower down, \
+                    use Lean right. Measure how far off it is 100 mm below the top marks. 1 mm too \
+                    far right there wants -1.0.";
+/// How far the lean rail reaches either way, in millimetres per 100 mm.
+const LEAN_REACH: f32 = 5.0;
 /// How often the dialog looks for machines while it is up and idle, in
 /// seconds.
 const SCAN_EVERY: f64 = 1.0;
@@ -169,6 +174,9 @@ pub struct CutterForm {
     /// One figure for both roles, because it describes the machine's sensor
     /// and not the tool. Kept in the preferences.
     pub nudge: (i16, i16),
+    /// How far a cut is moved right for every 100 mm down the sheet, in
+    /// tenths of a millimetre. Kept in the preferences beside the nudge.
+    pub lean: i16,
 }
 
 impl Default for CutterForm {
@@ -198,6 +206,7 @@ impl Default for CutterForm {
                 Some(cutter::UsbPrint::detect)
             },
             nudge: (0, 0),
+            lean: 0,
         }
     }
 }
@@ -251,6 +260,7 @@ impl CutterForm {
             role: self.role,
             use_marks: s.use_marks && page.marks.is_some() && self.planning_machine().marks,
             nudge: self.nudge,
+            lean: self.lean,
             ..s
         }
     }
@@ -584,7 +594,8 @@ fn send_header(job: &Job) -> String {
     };
     format!(
         "Send to {}: {}, pressure {}, speed {}, passes {}, {depth}, registration marks {}, \
-         cutting mat {mat}, moved {:.1} mm right and {:.1} mm down, {} {}, {:.1} mm",
+         cutting mat {mat}, moved {:.1} mm right and {:.1} mm down, leaning {:.1} mm right per \
+         100 mm, {} {}, {:.1} mm",
         job.machine().name,
         offered(s.role).unwrap_or("Cut"),
         s.pressure,
@@ -593,6 +604,7 @@ fn send_header(job: &Job) -> String {
         if s.use_marks { "on" } else { "off" },
         f32::from(s.nudge.0) * 0.1,
         f32::from(s.nudge.1) * 0.1,
+        f32::from(s.lean) * 0.1,
         job.path_count(),
         if job.path_count() == 1 {
             "path"
@@ -659,8 +671,8 @@ fn whole_row(ui: &mut Ui, p: &Palette, label: &str, value: &mut u8, lo: u8, hi: 
 }
 
 /// A rail for one alignment figure, kept in tenths of a millimetre.
-fn align_row(ui: &mut Ui, p: &Palette, label: &str, tenths: &mut i16) {
-    let span = -ALIGN_REACH..=ALIGN_REACH;
+fn align_row(ui: &mut Ui, p: &Palette, label: &str, reach: f32, tenths: &mut i16) {
+    let span = -reach..=reach;
     let mut v = f32::from(*tenths) * 0.1;
     widgets::typed_row(
         ui,
@@ -676,9 +688,7 @@ fn align_row(ui: &mut Ui, p: &Palette, label: &str, tenths: &mut i16) {
             figure: widgets::Figure::new(1.0, " mm", 1),
         },
     );
-    *tenths = (v * 10.0)
-        .round()
-        .clamp(-ALIGN_REACH * 10.0, ALIGN_REACH * 10.0) as i16;
+    *tenths = (v * 10.0).round().clamp(-reach * 10.0, reach * 10.0) as i16;
 }
 
 /// The card at the head of the dialog: which machine a job would go to.
@@ -780,7 +790,7 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
     if offered(ed.cutter.role).is_none() {
         ed.cutter.role = PathRole::Cut;
     }
-    let nudge_before = ed.cutter.nudge;
+    let nudge_before = (ed.cutter.nudge, ed.cutter.lean);
     let page = Page::of(&ed.doc);
     let marks_fit = page.marks.is_some();
     let doc_marks = ed.doc.marks;
@@ -926,11 +936,15 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
                 ui.add_space(12.0);
                 caption(ui, p, "Alignment");
                 ui.add_space(6.0);
-                align_row(ui, p, "Move right", &mut form.nudge.0);
+                align_row(ui, p, "Move right", ALIGN_REACH, &mut form.nudge.0);
                 ui.add_space(8.0);
-                align_row(ui, p, "Move down", &mut form.nudge.1);
+                align_row(ui, p, "Move down", ALIGN_REACH, &mut form.nudge.1);
                 ui.add_space(4.0);
                 caption(ui, p, ALIGN);
+                ui.add_space(8.0);
+                align_row(ui, p, "Lean right", LEAN_REACH, &mut form.lean);
+                ui.add_space(4.0);
+                caption(ui, p, LEAN);
             });
             ui.add_space(12.0);
 
@@ -1032,7 +1046,7 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
     }
     // The alignment is a preference. The file is written on the usual
     // schedule, not here.
-    if ed.cutter.nudge != nudge_before {
+    if (ed.cutter.nudge, ed.cutter.lean) != nudge_before {
         crate::prefs::mark_dirty();
     }
     if request.is_some() {
@@ -2028,10 +2042,22 @@ mod tests {
         let plain = f.plan_job(&ed.layers, &ed.doc).unwrap();
         f.nudge = (-10, 20);
         let moved = f.plan_job(&ed.layers, &ed.doc).unwrap();
+        // A lean is a third figure and moves the paths again.
+        f.lean = -8;
+        let leant = f.plan_job(&ed.layers, &ed.doc).unwrap();
+        assert_ne!(moved.path_blocks(), leant.path_blocks());
+        assert!(
+            send_header(&leant).contains(", leaning -0.8 mm right per 100 mm, "),
+            "{}",
+            send_header(&leant)
+        );
+        f.lean = 0;
         assert_ne!(plain.path_blocks(), moved.path_blocks());
         assert_eq!(plain.setup_block(), moved.setup_block());
         assert!(
-            send_header(&moved).contains(", moved -1.0 mm right and 2.0 mm down, "),
+            send_header(&moved).contains(
+                ", moved -1.0 mm right and 2.0 mm down, leaning 0.0 mm right per 100 mm, "
+            ),
             "{}",
             send_header(&moved)
         );
@@ -2045,7 +2071,7 @@ mod tests {
         let mut ed = opened();
         let shot = Harness::new().settled(&mut ed);
         assert!(
-            shot.has("Move right") && shot.has("Move down"),
+            shot.has("Move right") && shot.has("Move down") && shot.has("Lean right"),
             "{:?}",
             shot.words()
         );
