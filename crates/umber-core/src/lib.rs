@@ -27,6 +27,7 @@ pub mod harmony;
 pub mod history;
 pub mod input;
 pub mod layer;
+pub mod machine;
 pub mod overlay;
 pub mod palette;
 pub mod palimport;
