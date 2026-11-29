@@ -4675,6 +4675,20 @@ design shows a whole row of them.
   a preferences file only the customised ones, because silence means opposite
   things in the two files — and a file carrying a keyboard to another machine
   must not fall back on "this build's default".
+- **Every modal is shown with `tabs::FitModal::show_fitted`, never egui's own
+  `show`.** `egui::Modal` centres its content at whatever height it asks for,
+  so a dialog taller than the window hangs off both ends and takes its buttons
+  with it: the Send to cutter dialog did on a 1080p screen. `show_fitted` puts
+  the content in one vertical scroll area capped at the window's height less
+  `MODAL_GUTTER` and the frame. A dialog that fits is untouched; one that does
+  not scrolls whole, and an inner scroll area still takes the wheel first.
+  **It must `set_max_height` before the scroll area**: an `Area` offers its
+  content `default_area_size`, 400 points tall, and a scroll area takes that as
+  a ceiling where a plain `Ui` grows past it, so every dialog stopped at 400.
+  `every_modal_is_shown_fitted` reads the sources and fails on a bare `show`.
+  The fit is the backstop, not the layout: the cutter dialog is two columns
+  with its rails paired so it does not need to scroll, and
+  `the_dialog_fits_a_small_window` holds it under 640 points.
 - **A dialog's button strip goes inside a `horizontal`.** A bare
   `Layout::right_to_left(Align::Center)` takes the *whole* of the remaining
   height of the `Ui` it is in, because the align is the cross axis — so on a

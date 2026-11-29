@@ -25,6 +25,7 @@ use crate::editor::Editor;
 use crate::icons::{self, Icon};
 use crate::logo;
 use crate::tabs;
+use crate::tabs::FitModal as _;
 use crate::theme::{Palette, text};
 use crate::update::{self, Status, Version};
 use egui::{Align2, FontId, Sense, vec2};
@@ -81,7 +82,7 @@ fn first_run_notice(root: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
 
     egui::Modal::new(egui::Id::new("update-first-run"))
         .frame(tabs::dialog_frame(p))
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(420.0);
             heading(ui, p, "Umber checks for new versions");
             ui.add_space(10.0);
@@ -120,7 +121,7 @@ fn dialog(root: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
 
     let modal = egui::Modal::new(egui::Id::new("about"))
         .frame(tabs::dialog_frame(p))
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(430.0);
 
             ui.horizontal(|ui| {

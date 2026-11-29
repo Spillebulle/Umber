@@ -45,6 +45,7 @@ use crate::brushlib::{self, Notice};
 use crate::controls;
 use crate::editor::Editor;
 use crate::icons::Icon;
+use crate::tabs::FitModal as _;
 use crate::theme::{Palette, metrics, text};
 use crate::ui::icon_button;
 use crate::widgets;
@@ -229,7 +230,7 @@ fn browser(root: &mut Ui, p: &Palette, ed: &mut Editor, state: &mut State) {
                 .corner_radius(10)
                 .inner_margin(Margin::symmetric(22, 18)),
         )
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 8.0;
             header(ui, p, state);

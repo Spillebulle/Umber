@@ -26,14 +26,23 @@ use crate::controls;
 use crate::cutter::{self, Device, Event, Opener, Stage, Timing, Work, Worker};
 use crate::editor::Editor;
 use crate::tabs;
+use crate::tabs::FitModal as _;
 use crate::theme::{Palette, text};
 use crate::widgets;
 
+/// The width of one of the dialog's two columns.
+///
+/// Two columns because one was taller than a 1080p window: the machine and
+/// the job's settings on the left, the alignment, the summary and the log on
+/// the right. `the_dialog_fits_a_small_window` holds the height.
+const COLUMN: f32 = 340.0;
+/// The air between the columns.
+const COLUMN_GAP: f32 = 24.0;
 /// The dialog's width.
-const WIDTH: f32 = 420.0;
+const WIDTH: f32 = COLUMN * 2.0 + COLUMN_GAP;
 /// The log's height, fixed so a growing log scrolls rather than growing the
 /// dialog.
-const LOG_HEIGHT: f32 = 160.0;
+const LOG_HEIGHT: f32 = 120.0;
 /// The most lines the log keeps. Past it, lines are let go from the middle.
 pub const MAX_LOG_LINES: usize = 2000;
 /// The lines at the start of the log that are never let go: the version,
@@ -670,6 +679,20 @@ fn stage_line(phase: CutterPhase, role: PathRole) -> Option<String> {
     }
 }
 
+/// Two rails on one line, each half the width, to keep the dialog short.
+///
+/// The figures can be typed, so the exactness a shorter rail gives up is still
+/// there to be had.
+fn side_by_side(ui: &mut Ui, add: impl FnOnce(&mut Ui, &mut Ui)) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        ui.columns(2, |columns| {
+            let (a, b) = columns.split_at_mut(1);
+            add(&mut a[0], &mut b[0]);
+        });
+    });
+}
+
 /// A rail for a whole number between `lo` and `hi`.
 fn whole_row(ui: &mut Ui, p: &Palette, label: &str, value: &mut u8, lo: u8, hi: u8) {
     let span = f32::from(lo)..=f32::from(hi);
@@ -849,177 +872,188 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
 
     let modal = egui::Modal::new(egui::Id::new("send-to-cutter"))
         .frame(tabs::dialog_frame(p))
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(WIDTH);
             heading(ui, p, "Send to cutter");
             ui.add_space(12.0);
-            ui.add_enabled_ui(!busy, |ui| machine_card(ui, p, form, card_mat));
-            ui.add_space(12.0);
-
-            // Nothing on the form changes a job that is running, so it is
-            // not offered as though it might.
-            ui.add_enabled_ui(!busy, |ui| {
-                caption(ui, p, "Role");
-                ui.add_space(6.0);
-                let roles: Vec<(PathRole, &str)> = PathRole::ALL
-                    .into_iter()
-                    .filter_map(|r| offered(r).map(|label| (r, label)))
-                    .collect();
-                widgets::segmented(ui, p, &mut form.role, &roles);
-                ui.add_space(12.0);
-
-                if !limits.marks {
-                    let mut off = false;
-                    ui.add_enabled_ui(false, |ui| {
-                        widgets::toggle_row(ui, p, "Use registration marks", &mut off);
-                    });
-                    ui.add_space(4.0);
-                    caption(ui, p, NO_SENSOR);
-                } else if marks_fit {
-                    widgets::toggle_row(
-                        ui,
-                        p,
-                        "Use registration marks",
-                        &mut form.settings_mut().use_marks,
-                    );
-                } else {
-                    // Shown off, and the artist's own choice is left as it was
-                    // for the day the page can hold marks.
-                    let mut off = false;
-                    ui.add_enabled_ui(false, |ui| {
-                        widgets::toggle_row(ui, p, "Use registration marks", &mut off);
-                    });
-                    ui.add_space(4.0);
-                    caption(
-                        ui,
-                        p,
-                        if doc_marks {
-                            MARKS_DO_NOT_FIT
-                        } else {
-                            NO_MARKS
-                        },
-                    );
-                }
-                ui.add_space(8.0);
-                if limits.mats.is_empty() {
-                    let mut off = false;
-                    ui.add_enabled_ui(false, |ui| {
-                        widgets::toggle_row(ui, p, "Cutting mat", &mut off);
-                    });
-                    ui.add_space(4.0);
-                    caption(ui, p, NO_MAT_COMMAND);
-                } else {
-                    widgets::toggle_row(ui, p, "Cutting mat", &mut form.settings_mut().mat);
-                    ui.add_space(4.0);
-                    caption(ui, p, MAT);
-                }
-                ui.add_space(12.0);
-
-                // The rails reach as far as this machine does, and a figure
-                // left over from a machine that reached further is brought
-                // in, so what the rail shows is what is sent.
-                let s = form.settings_mut();
-                s.pressure = s.pressure.clamp(1, limits.max_pressure);
-                s.speed = s.speed.clamp(1, limits.max_speed);
-                whole_row(ui, p, "Pressure", &mut s.pressure, 1, limits.max_pressure);
-                ui.add_space(8.0);
-                whole_row(ui, p, "Speed", &mut s.speed, 1, limits.max_speed);
-                ui.add_space(8.0);
-                whole_row(ui, p, "Passes", &mut s.passes, 1, 5);
-
-                // A pen has no blade, so the depth is offered for a cut alone,
-                // and only on a machine whose blade is set from here.
-                match form.role {
-                    PathRole::Cut if !limits.autoblade => {}
-                    PathRole::Cut => {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(COLUMN);
+                    // Nothing on the form changes a job that is running, so it is
+                    // not offered as though it might.
+                    ui.add_enabled_ui(!busy, |ui| {
+                        machine_card(ui, p, form, card_mat);
                         ui.add_space(12.0);
-                        let mut on = form.cut.depth.is_some();
-                        widgets::toggle_row(ui, p, "Set blade depth", &mut on);
-                        form.cut.depth = match (on, form.cut.depth) {
-                            (true, Some(d)) => Some(d),
-                            (true, None) => Some(form.last_depth),
-                            (false, Some(d)) => {
-                                form.last_depth = d;
-                                None
-                            }
-                            (false, None) => None,
-                        };
-                        if let Some(d) = form.cut.depth.as_mut() {
-                            ui.add_space(8.0);
-                            whole_row(ui, p, "Blade depth", d, 0, 10);
+                        caption(ui, p, "Role");
+                        ui.add_space(6.0);
+                        let roles: Vec<(PathRole, &str)> = PathRole::ALL
+                            .into_iter()
+                            .filter_map(|r| offered(r).map(|label| (r, label)))
+                            .collect();
+                        widgets::segmented(ui, p, &mut form.role, &roles);
+                        ui.add_space(12.0);
+
+                        if !limits.marks {
+                            let mut off = false;
+                            ui.add_enabled_ui(false, |ui| {
+                                widgets::toggle_row(ui, p, "Use registration marks", &mut off);
+                            });
+                            ui.add_space(4.0);
+                            caption(ui, p, NO_SENSOR);
+                        } else if marks_fit {
+                            widgets::toggle_row(
+                                ui,
+                                p,
+                                "Use registration marks",
+                                &mut form.settings_mut().use_marks,
+                            );
+                        } else {
+                            // Shown off, and the artist's own choice is left as it was
+                            // for the day the page can hold marks.
+                            let mut off = false;
+                            ui.add_enabled_ui(false, |ui| {
+                                widgets::toggle_row(ui, p, "Use registration marks", &mut off);
+                            });
+                            ui.add_space(4.0);
+                            caption(
+                                ui,
+                                p,
+                                if doc_marks {
+                                    MARKS_DO_NOT_FIT
+                                } else {
+                                    NO_MARKS
+                                },
+                            );
                         }
+                        ui.add_space(8.0);
+                        if limits.mats.is_empty() {
+                            let mut off = false;
+                            ui.add_enabled_ui(false, |ui| {
+                                widgets::toggle_row(ui, p, "Cutting mat", &mut off);
+                            });
+                            ui.add_space(4.0);
+                            caption(ui, p, NO_MAT_COMMAND);
+                        } else {
+                            widgets::toggle_row(ui, p, "Cutting mat", &mut form.settings_mut().mat);
+                            ui.add_space(4.0);
+                            caption(ui, p, MAT);
+                        }
+                        ui.add_space(12.0);
+
+                        // The rails reach as far as this machine does, and a figure
+                        // left over from a machine that reached further is brought
+                        // in, so what the rail shows is what is sent.
+                        let s = form.settings_mut();
+                        s.pressure = s.pressure.clamp(1, limits.max_pressure);
+                        s.speed = s.speed.clamp(1, limits.max_speed);
+                        side_by_side(ui, |a, b| {
+                            whole_row(a, p, "Pressure", &mut s.pressure, 1, limits.max_pressure);
+                            whole_row(b, p, "Speed", &mut s.speed, 1, limits.max_speed);
+                        });
+                        ui.add_space(8.0);
+                        whole_row(ui, p, "Passes", &mut s.passes, 1, 5);
+
+                        // A pen has no blade, so the depth is offered for a cut alone,
+                        // and only on a machine whose blade is set from here.
+                        match form.role {
+                            PathRole::Cut if !limits.autoblade => {}
+                            PathRole::Cut => {
+                                ui.add_space(12.0);
+                                let mut on = form.cut.depth.is_some();
+                                widgets::toggle_row(ui, p, "Set blade depth", &mut on);
+                                form.cut.depth = match (on, form.cut.depth) {
+                                    (true, Some(d)) => Some(d),
+                                    (true, None) => Some(form.last_depth),
+                                    (false, Some(d)) => {
+                                        form.last_depth = d;
+                                        None
+                                    }
+                                    (false, None) => None,
+                                };
+                                if let Some(d) = form.cut.depth.as_mut() {
+                                    ui.add_space(8.0);
+                                    whole_row(ui, p, "Blade depth", d, 0, 10);
+                                }
+                                ui.add_space(4.0);
+                                caption(ui, p, BLADE_DEPTH);
+                            }
+                            PathRole::Plot | PathRole::Ink => {}
+                        }
+                    });
+                });
+                // The row puts its own spacing either side of this.
+                ui.add_space(COLUMN_GAP - 2.0 * ui.spacing().item_spacing.x);
+                ui.vertical(|ui| {
+                    ui.set_width(COLUMN);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        caption(ui, p, "Alignment");
+                        ui.add_space(6.0);
+                        side_by_side(ui, |a, b| {
+                            align_row(a, p, "Move right", ALIGN_REACH, &mut form.nudge.0);
+                            align_row(b, p, "Move down", ALIGN_REACH, &mut form.nudge.1);
+                        });
                         ui.add_space(4.0);
-                        caption(ui, p, BLADE_DEPTH);
+                        caption(ui, p, ALIGN);
+                        ui.add_space(8.0);
+                        align_row(ui, p, "Lean right", LEAN_REACH, &mut form.lean);
+                        ui.add_space(4.0);
+                        caption(ui, p, LEAN);
+                    });
+                    ui.add_space(12.0);
+
+                    // After the controls, so a role or a figure changed this frame is
+                    // summarised this frame rather than on the next one.
+                    let (summary, is_refusal) = form.summary(layers, doc);
+                    refused = is_refusal;
+                    line(ui, p, summary);
+                    ui.add_space(6.0);
+                    caption(ui, p, FIRST_TEST);
+                    if !SUPPORTED {
+                        ui.add_space(4.0);
+                        caption(ui, p, WINDOWS_ONLY);
                     }
-                    PathRole::Plot | PathRole::Ink => {}
-                }
+                    ui.add_space(12.0);
 
-                ui.add_space(12.0);
-                caption(ui, p, "Alignment");
-                ui.add_space(6.0);
-                align_row(ui, p, "Move right", ALIGN_REACH, &mut form.nudge.0);
-                ui.add_space(8.0);
-                align_row(ui, p, "Move down", ALIGN_REACH, &mut form.nudge.1);
-                ui.add_space(4.0);
-                caption(ui, p, ALIGN);
-                ui.add_space(8.0);
-                align_row(ui, p, "Lean right", LEAN_REACH, &mut form.lean);
-                ui.add_space(4.0);
-                caption(ui, p, LEAN);
-            });
-            ui.add_space(12.0);
+                    if let Some(stage) = stage_line(phase, form.role) {
+                        line(ui, p, &stage);
+                        if hung {
+                            ui.add_space(4.0);
+                            caption(ui, p, HUNG);
+                        }
+                    } else if let Some(outcome) = &form.outcome {
+                        match outcome {
+                            Ok(said) | Err(said) => line(ui, p, said),
+                        }
+                    }
 
-            // After the controls, so a role or a figure changed this frame is
-            // summarised this frame rather than on the next one.
-            let (summary, is_refusal) = form.summary(layers, doc);
-            refused = is_refusal;
-            line(ui, p, summary);
-            ui.add_space(6.0);
-            caption(ui, p, FIRST_TEST);
-            if !SUPPORTED {
-                ui.add_space(4.0);
-                caption(ui, p, WINDOWS_ONLY);
-            }
-            ui.add_space(12.0);
-
-            if let Some(stage) = stage_line(phase, form.role) {
-                line(ui, p, &stage);
-                if hung {
-                    ui.add_space(4.0);
-                    caption(ui, p, HUNG);
-                }
-            } else if let Some(outcome) = &form.outcome {
-                match outcome {
-                    Ok(said) | Err(said) => line(ui, p, said),
-                }
-            }
-
-            if !form.log.is_empty() {
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if tabs::button(ui, p, "Copy log", false) {
-                        ui.ctx().copy_text(form.log_text().to_owned());
+                    if !form.log.is_empty() {
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if tabs::button(ui, p, "Copy log", false) {
+                                ui.ctx().copy_text(form.log_text().to_owned());
+                            }
+                        });
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("cutter-log")
+                            .max_height(LOG_HEIGHT)
+                            .min_scrolled_height(LOG_HEIGHT)
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                // A `&str` is a read-only buffer, so this is a real,
+                                // selectable text field that cannot be edited.
+                                let mut text = form.log_text();
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut text)
+                                        .font(egui::FontId::monospace(text::TINY))
+                                        .desired_width(f32::INFINITY)
+                                        .text_color(p.text_muted),
+                                );
+                            });
                     }
                 });
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("cutter-log")
-                    .max_height(LOG_HEIGHT)
-                    .min_scrolled_height(LOG_HEIGHT)
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        // A `&str` is a read-only buffer, so this is a real,
-                        // selectable text field that cannot be edited.
-                        let mut text = form.log_text();
-                        ui.add(
-                            egui::TextEdit::multiline(&mut text)
-                                .font(egui::FontId::monospace(text::TINY))
-                                .desired_width(f32::INFINITY)
-                                .text_color(p.text_muted),
-                        );
-                    });
-            }
+            });
 
             ui.add_space(16.0);
             // Inside a `horizontal`, for `canvasdlg`'s reason.
@@ -1317,6 +1351,79 @@ mod tests {
         ed.open_cutter();
         ed.cutter.devices = vec![plugged("113a", "a")];
         ed
+    }
+
+    /// The dialog at its tallest: a machine with its untried caption, the
+    /// blade depth on, an outcome and a log. One column of this was taller
+    /// than a 1080p window, which is 720 points at 150% before the title bar
+    /// and the menu come off, so the bound is well inside that.
+    #[test]
+    fn the_dialog_fits_a_small_window() {
+        let mut h = Harness::new();
+        let mut ed = opened();
+        ed.cutter.cut.depth = Some(FIRST_DEPTH);
+        ed.cutter.absorb(vec![
+            Event::Line("> 2 \x1b\x04".to_string()),
+            Event::Checked(Ok(
+                "Connected. Firmware CAMEO V1.10. The cutter is ready.".to_string()
+            )),
+        ]);
+        let shot = h.settled(&mut ed);
+        assert!(shot.has("Blade depth") && shot.has("Copy log"));
+        let rect = h
+            .ctx
+            .memory(|m| m.area_rect(egui::Id::new("send-to-cutter")))
+            .expect("the dialog is up");
+        // The harness window is 1000 tall, so this is the dialog's own
+        // height and not one the fit has already cut down.
+        assert!(
+            rect.height() <= 640.0,
+            "the dialog is {} tall",
+            rect.height()
+        );
+        assert!(rect.width() <= 800.0, "the dialog is {} wide", rect.width());
+    }
+
+    /// Pictures of the dialog at its tallest, in a window it fits and in one
+    /// it does not. No assertion says whether two columns read as one form.
+    ///
+    /// ```sh
+    /// cargo test -p umber-app cutter_dialog_preview -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "writes preview PNGs and wants a GPU; run deliberately"]
+    #[cfg(debug_assertions)]
+    fn cutter_dialog_preview() {
+        use crate::docshot;
+
+        let Some(mut stage) = docshot::Stage::new() else {
+            eprintln!("no GPU adapter: nothing to draw into. Skipped.");
+            return;
+        };
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/cutter-dialog");
+        std::fs::create_dir_all(&dir).expect("create the preview directory");
+        let palette = Palette::of(ThemeKind::Graphite);
+        for (name, size) in [
+            ("1-fits", vec2(1280.0, 680.0)),
+            ("2-short-window", vec2(1000.0, 420.0)),
+        ] {
+            let mut ed = opened();
+            ed.cutter.cut.depth = Some(FIRST_DEPTH);
+            ed.cutter.absorb(vec![
+                Event::Line("> 2 \x1b\x04".to_string()),
+                Event::Line("< 16 CAMEO V1.10    \x03".to_string()),
+                Event::Checked(Ok(
+                    "Connected. Firmware CAMEO V1.10. The cutter is ready.".to_string()
+                )),
+            ]);
+            let image = stage.shoot(size, 1.0, &palette, palette.backdrop, |root| {
+                show(root, &palette, &mut ed);
+            });
+            let path = dir.join(format!("{name}.png"));
+            let (path, ..) = docshot::write_png(&path, &image).expect("write the preview");
+            eprintln!("{}", path.display());
+        }
     }
 
     #[test]

@@ -46,6 +46,7 @@ use crate::icons::{self, Icon};
 use crate::inputlog;
 use crate::prefs;
 use crate::shortcuts::{self, Action, Binding};
+use crate::tabs::FitModal as _;
 use crate::tabs::Notice;
 use crate::theme::contrast::{self, Ink};
 use crate::theme::{Accent, Palette, ThemeKind, Token, TokenGroup, metrics, text};
@@ -153,7 +154,7 @@ pub fn show(root: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &mut UiA
                 .corner_radius(CORNER)
                 .inner_margin(Margin::ZERO),
         )
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(width);
             ui.set_height(height);
 
@@ -3100,7 +3101,7 @@ fn token_picker(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor, state: &mut The
                 .corner_radius(CORNER)
                 .inner_margin(Margin::symmetric(14, 12)),
         )
-        .show(ui.ctx(), |ui| {
+        .show_fitted(ui.ctx(), |ui| {
             ui.set_width(TOKEN_PICKER_WIDTH);
             // The token's name, and it is load-bearing rather than decoration:
             // `Modal` anchors its area to the centre of the window, so this may
@@ -4684,9 +4685,10 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let modal = egui::Modal::new(egui::Id::new("settings")).show(ui.ctx(), |ui| {
-                        token_row(ui, &palette, ed, state, Token::Window, true)
-                    });
+                    let modal = egui::Modal::new(egui::Id::new("settings"))
+                        .show_fitted(ui.ctx(), |ui| {
+                            token_row(ui, &palette, ed, state, Token::Window, true)
+                        });
                     let _ = modal.should_close();
                 },
             );

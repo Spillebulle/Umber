@@ -29,6 +29,7 @@ use umber_core::{Background, Color, Hsv};
 use crate::colorpicker;
 use crate::editor::Editor;
 use crate::tabs;
+use crate::tabs::FitModal as _;
 use crate::theme::{Palette, text};
 use crate::widgets;
 
@@ -120,7 +121,7 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor, out: &mut Outcome) {
 
     let modal = egui::Modal::new(egui::Id::new("export-image"))
         .frame(tabs::dialog_frame(p))
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(360.0);
             heading(ui, p, "Export image");
             ui.add_space(4.0);

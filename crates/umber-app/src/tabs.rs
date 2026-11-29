@@ -389,7 +389,7 @@ fn tip_close_prompt(
     let mut choice = None;
     let modal = egui::Modal::new(egui::Id::new("close-tip"))
         .frame(dialog_frame(p))
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(420.0);
             ui.label(
                 egui::RichText::new(format!("Use “{title}” as the tip before closing?"))
@@ -469,7 +469,7 @@ pub fn close_prompt(root: &mut egui::Ui, p: &Palette, ed: &mut Editor) -> Option
 
     let modal = egui::Modal::new(egui::Id::new("close-document"))
         .frame(dialog_frame(p))
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(420.0);
             ui.label(
                 egui::RichText::new(format!("Save “{title}” before closing?"))
@@ -572,7 +572,7 @@ pub fn quit_prompt(root: &mut egui::Ui, p: &Palette, ed: &mut Editor) -> Option<
 
     let modal = egui::Modal::new(egui::Id::new("quit-umber"))
         .frame(dialog_frame(p))
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(440.0);
             ui.label(
                 egui::RichText::new(if names.len() == 1 {
@@ -680,7 +680,7 @@ pub fn loading(root: &mut egui::Ui, p: &Palette, ed: &Editor) {
 
     egui::Modal::new(egui::Id::new("document-loading"))
         .frame(dialog_frame(p))
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(360.0);
             ui.label(
                 egui::RichText::new(format!("Opening “{}”", load.name))
@@ -708,7 +708,7 @@ pub fn notice(root: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
 
     let modal = egui::Modal::new(egui::Id::new("import-notice"))
         .frame(dialog_frame(p))
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(460.0);
             ui.label(
                 egui::RichText::new(&notice.title)
@@ -782,6 +782,67 @@ pub(crate) fn dialog_frame(p: &Palette) -> Frame {
         .stroke(Stroke::new(DIALOG_STROKE, p.popover_border))
         .corner_radius(8)
         .inner_margin(Margin::same(DIALOG_MARGIN as i8))
+}
+
+/// The air left between a modal and the edge of the window, each side.
+pub(crate) const MODAL_GUTTER: f32 = 12.0;
+
+/// Showing a modal so that it cannot be taller than the window.
+///
+/// `egui::Modal` centres its content and gives it whatever height it asks
+/// for, so a dialog taller than the window hangs off both ends, and the end
+/// it hangs off at the bottom is where its buttons are. Every modal in Umber
+/// goes through [`FitModal::show_fitted`] instead, which is `show` with the
+/// content inside one vertical scroll area capped at the window's height.
+///
+/// A dialog that fits is untouched: the area shrinks to its content and draws
+/// no bar. One that does not fit scrolls as a whole. A dialog with a scroll
+/// area of its own keeps it, and the wheel still goes to the inner one first.
+///
+/// A trait on `egui::Modal` rather than a helper that builds the modal, so a
+/// call site changes one word and keeps its own frame, backdrop and response.
+/// `every_modal_is_shown_fitted` reads the sources and fails on a bare `show`.
+pub(crate) trait FitModal {
+    fn show_fitted<T>(
+        self,
+        ctx: &egui::Context,
+        content: impl FnOnce(&mut egui::Ui) -> T,
+    ) -> egui::ModalResponse<T>;
+}
+
+impl FitModal for egui::Modal {
+    fn show_fitted<T>(
+        self,
+        ctx: &egui::Context,
+        content: impl FnOnce(&mut egui::Ui) -> T,
+    ) -> egui::ModalResponse<T> {
+        // The frame's own margin and stroke are outside the scroll area, so
+        // they come off the room there is.
+        let frame = self.frame.map_or(0.0, |f| f.total_margin().sum().y);
+        let room = modal_room(ctx.content_rect().height(), frame);
+        self.show(ctx, |ui| {
+            // An area offers its content `default_area_size`, 400 points
+            // tall, and a scroll area takes what it is offered as its
+            // ceiling where a plain `Ui` simply grows past it. So the room is
+            // offered outright, or every dialog would stop at 400.
+            ui.set_max_height(room);
+            egui::ScrollArea::vertical()
+                .id_salt("fit-modal")
+                .max_height(room)
+                .auto_shrink([true, true])
+                .show(ui, content)
+                .inner
+        })
+    }
+}
+
+/// How tall a modal's content may be in a window `window` points tall, where
+/// the modal's frame takes `frame` points of its own.
+///
+/// Never under a button's height, so a window dragged absurdly short still
+/// leaves something to scroll rather than a negative size.
+fn modal_room(window: f32, frame: f32) -> f32 {
+    (window - 2.0 * MODAL_GUTTER - frame).max(BUTTON_HEIGHT)
 }
 
 /// How tall a [`button`] is.
@@ -858,6 +919,107 @@ pub(crate) fn button(ui: &mut egui::Ui, p: &Palette, label: &str, strong: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A modal of `content` points of rows in a window `window` tall, and
+    /// the rectangle it came out at.
+    fn modal_rect(window: f32, content: f32) -> egui::Rect {
+        let ctx = egui::Context::default();
+        let p = Palette::of(crate::theme::ThemeKind::Graphite);
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx, &p);
+        let id = egui::Id::new("fit-test");
+        // Twice: an area is sized on its first frame and placed on its next.
+        for _ in 0..3 {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, window),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Modal::new(id)
+                        .frame(dialog_frame(&p))
+                        .show_fitted(ui.ctx(), |ui| {
+                            ui.set_width(300.0);
+                            ui.allocate_space(egui::vec2(300.0, content));
+                        });
+                },
+            );
+        }
+        ctx.memory(|m| m.area_rect(id)).expect("the modal is up")
+    }
+
+    #[test]
+    fn a_modal_taller_than_the_window_stays_inside_it() {
+        let rect = modal_rect(400.0, 2000.0);
+        assert!(rect.top() >= MODAL_GUTTER - 0.5, "{rect:?}");
+        assert!(rect.bottom() <= 400.0 - MODAL_GUTTER + 0.5, "{rect:?}");
+        // And it uses the room there is rather than collapsing.
+        assert!(rect.height() > 300.0, "{rect:?}");
+    }
+
+    #[test]
+    fn a_modal_that_fits_is_the_height_of_its_content() {
+        let frame = dialog_frame(&Palette::of(crate::theme::ThemeKind::Graphite))
+            .total_margin()
+            .sum()
+            .y;
+        let rect = modal_rect(900.0, 200.0);
+        assert!((rect.height() - (200.0 + frame)).abs() < 1.0, "{rect:?}");
+        // No gutter for a bar that is not there.
+        assert!((rect.width() - (300.0 + frame)).abs() < 1.0, "{rect:?}");
+    }
+
+    #[test]
+    fn a_window_too_short_for_anything_still_leaves_room_to_scroll() {
+        assert_eq!(modal_room(10.0, 40.0), BUTTON_HEIGHT);
+        assert_eq!(modal_room(500.0, 40.0), 500.0 - 2.0 * MODAL_GUTTER - 40.0);
+    }
+
+    /// Reads every source file: a modal built and then shown with egui's own
+    /// `show` is one that can hang off the window. The needle is assembled so
+    /// this test does not find itself.
+    #[test]
+    fn every_modal_is_shown_fitted() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("the source directory") {
+                let path = entry.expect("an entry").path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let built = concat!("Modal::", "new(");
+        let shown = concat!(".sh", "ow");
+        let mut seen = 0;
+        for file in files {
+            let source = std::fs::read_to_string(&file).expect("a source file");
+            let mut rest = source.as_str();
+            while let Some(at) = rest.find(built) {
+                rest = &rest[at + built.len()..];
+                let call = rest.find(shown).expect("a modal that is never shown");
+                assert!(
+                    rest[call + shown.len()..].starts_with("_fitted("),
+                    "{} shows a modal that is not fitted to the window",
+                    file.display()
+                );
+                seen += 1;
+            }
+        }
+        assert!(
+            seen >= 20,
+            "found only {seen} modals, so the scan is broken"
+        );
+    }
 
     /// Total width the strip would need to draw `widths`.
     fn spans(widths: &[f32]) -> f32 {

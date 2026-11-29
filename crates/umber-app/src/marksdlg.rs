@@ -17,6 +17,7 @@ use umber_core::sheet::{ARM_MAX_MM, ARM_MIN_MM, THICK_BELOW_MM, arm_within};
 use crate::controls;
 use crate::editor::Editor;
 use crate::tabs;
+use crate::tabs::FitModal as _;
 use crate::theme::{Palette, text};
 use crate::widgets;
 
@@ -45,7 +46,7 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
     let modal = egui::Modal::new(egui::Id::new("registration-marks"))
         .frame(tabs::dialog_frame(p))
         .backdrop_color(egui::Color32::TRANSPARENT)
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(WIDTH);
             ui.label(
                 egui::RichText::new("Registration marks")

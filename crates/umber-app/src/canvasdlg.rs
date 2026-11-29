@@ -28,6 +28,7 @@ use umber_core::{Anchor, Background, Color, Document, Hsv, Unit, document};
 use crate::colorpicker;
 use crate::editor::Editor;
 use crate::tabs;
+use crate::tabs::FitModal as _;
 use crate::theme::{Palette, metrics, text};
 use crate::widgets;
 
@@ -342,7 +343,7 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor, out: &mut Outcome) {
 
     let modal = egui::Modal::new(egui::Id::new("canvas-settings"))
         .frame(tabs::dialog_frame(p))
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(360.0);
             heading(
                 ui,

@@ -21,6 +21,7 @@ use crate::layerdrag;
 use crate::palettelib;
 use crate::settings;
 use crate::shortcuts::{self, Action};
+use crate::tabs::FitModal as _;
 use crate::theme::{Palette, metrics, text};
 use crate::themelib;
 use crate::ui::{UiActions, icon_button};
@@ -2577,7 +2578,7 @@ fn module_library(root: &mut Ui, p: &Palette, ed: &mut Editor) {
                 .corner_radius(8)
                 .inner_margin(egui::Margin::same(18)),
         )
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(metrics::MODULE_LIBRARY_WIDTH);
             ui.horizontal(|ui| {
                 ui.label(

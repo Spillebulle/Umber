@@ -32,6 +32,7 @@ use crate::about;
 use crate::editor::Editor;
 use crate::icons::{self, Icon};
 use crate::tabs;
+use crate::tabs::FitModal as _;
 use crate::theme::{Palette, metrics, text};
 use crate::update::{self, Applied, Exit, Flow, Phase, Version};
 use crate::widgets;
@@ -76,7 +77,7 @@ pub fn show(root: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
 
     let modal = egui::Modal::new(egui::Id::new("update"))
         .frame(tabs::dialog_frame(p))
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(metrics::UPDATE_DIALOG_WIDTH);
             match flow.phase() {
                 Phase::Offer => offer(ui, p, &flow, &actions, &mut act),

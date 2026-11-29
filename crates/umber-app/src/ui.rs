@@ -25,6 +25,7 @@ use crate::pathtool::PathMode;
 use crate::shortcuts::{self, Action};
 use crate::syspick;
 use crate::tabs;
+use crate::tabs::FitModal as _;
 use crate::theme::contrast::{self, Ink};
 use crate::theme::{Palette, metrics, text};
 use crate::tweaks::Tweak;
@@ -4500,7 +4501,7 @@ pub(crate) fn brush_editor(root: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
                 .corner_radius(8)
                 .inner_margin(Margin::same(18)),
         )
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             // Wider than the other modals because the Tip section is the
             // design's two-column grid and the Dynamics section is three curves
             // side by side. At 430 px either would have to stack, and a brush

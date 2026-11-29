@@ -89,6 +89,7 @@ use crate::controls;
 use crate::editor::Editor;
 use crate::icons::Icon;
 use crate::swatchdrag;
+use crate::tabs::FitModal as _;
 use crate::tabs::Notice;
 use crate::theme::{Palette, metrics, text};
 use crate::ui::icon_button;
@@ -1711,7 +1712,7 @@ pub fn dialogs(root: &mut Ui, p: &Palette, ed: &mut Editor) {
                 .corner_radius(8)
                 .inner_margin(egui::Margin::same(18)),
         )
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(w);
             ui.horizontal(|ui| {
                 ui.label(

@@ -56,6 +56,7 @@ use crate::brushdrag;
 use crate::controls;
 use crate::editor::{BrushTab, Editor};
 use crate::icons::{self, Icon};
+use crate::tabs::FitModal as _;
 use crate::theme::{Palette, metrics, text};
 use crate::ui::icon_button;
 use crate::widgets::{self, BrushRow};
@@ -2236,7 +2237,7 @@ fn browser(root: &mut Ui, p: &Palette, ed: &mut Editor, state: &mut State) {
                 .corner_radius(10)
                 .inner_margin(Margin::ZERO),
         )
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(width);
             ui.set_height(height);
             ui.horizontal_top(|ui| {

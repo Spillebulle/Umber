@@ -20,6 +20,7 @@ use umber_core::trace::{MAX_MARGIN, SMOOTHING};
 use crate::controls;
 use crate::editor::{Editor, TraceSource};
 use crate::tabs;
+use crate::tabs::FitModal as _;
 use crate::theme::{Palette, text};
 use crate::widgets;
 
@@ -77,7 +78,7 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
 
     let modal = egui::Modal::new(egui::Id::new("trace-outline"))
         .frame(tabs::dialog_frame(p))
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             ui.set_width(WIDTH);
             heading(ui, p, "Trace outline");
             ui.add_space(4.0);

@@ -44,6 +44,7 @@ use crate::autosave::{Offer, Recoverable};
 use crate::editor::Editor;
 use crate::icons::{self, Icon};
 use crate::tabs;
+use crate::tabs::FitModal as _;
 use crate::theme::{Palette, text};
 use crate::ui::UiActions;
 
@@ -176,7 +177,7 @@ pub fn show(root: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &mut UiA
 
     egui::Modal::new(egui::Id::new("recover-documents"))
         .frame(tabs::dialog_frame(p))
-        .show(root.ctx(), |ui| {
+        .show_fitted(root.ctx(), |ui| {
             body(ui, p, &found, &at_risk, &opened, &mut out)
         });
 
