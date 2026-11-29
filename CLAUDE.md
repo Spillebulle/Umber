@@ -2533,14 +2533,26 @@ everything 0.1.12 changed.
   - how many replies the marks search actually sends;
   - whether the tool is left down on the sheet after an error, since the end
     block is not sent then;
-  - whether `TB51` is the mark's length and `TB53` its line width, as the
-    reference sends them and Umber follows, or the other way round, as
-    py_silhouette sends them (`TB51` thickness, `TB53` length, then
-    `TB54,0,0` and `TB123,h,w,117,75`). Both are reported to find marks. A
-    machine told the wrong line width might misplace an L's corner, which is
-    a fourth candidate for the lean;
+  - what the third and fourth arguments of `TB123` do. Umber sends `0,0`, the
+    reference's `max(inset - 10, 0)`; py_silhouette sends `117,75` and the
+    reference's own Cameo 4 notes show `118,118`;
   - and the non-Windows build of `cutter.rs`, which nobody here can compile
     and CI checks.
+- **What the firmware does with the marks is written down for an ancestor,
+  the Graphtec CC100**, at dim13.org/GP-GL-on-the-Graphtec-CC100 (firmware
+  2.30, how it was learnt is not stated). It is the only firmware-level
+  account found and it is not the Portrait 4's. By it: `TB51` is the mark
+  length (5 to 20 mm) and `TB53` the line width (0.3 to 1.0 mm, stored and
+  unused), which is Umber's reading and settles py_silhouette's opposite one
+  as wrong; `TB99` switches the transform on and it is applied after a
+  successful search; `TB55,1` scales to the nominal mark distance; a bar is
+  placed at the midpoint of its two detected edges; and from the marks the
+  plotter builds a transform of rotation and optionally scale that applies to
+  everything plotted afterwards. `TB0` switches it off, and `FJ` and `TT`
+  clear it; Umber sends none of the three. `TB72,x,y` is a saved sensor to
+  knife correction and `TB71` reads it. **So the machine is meant to correct
+  a turned sheet, and the lean is not that.** A rotation cannot correct a
+  shear, which is what a sheet creeping sideways as it feeds is.
 - **Umber may not be closed while a job is in flight.**
   `CutterForm::close_refusal` is asked first in `CloseRequested` and raises a
   notice instead of exiting. The machine goes on cutting what it holds, so a
