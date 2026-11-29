@@ -2511,13 +2511,16 @@ everything 0.1.12 changed.
   the artist can find out:
   - **what is known**: on the artist's Portrait 4 with 0.1.11, USBPRINT
     opened, `ESC EOT` answered, 20 mm marks at 10 mm inset were found, and
-    thirteen blocks were cut. The cut landed too far right, by an amount
-    nobody has measured;
-  - why. The candidates are an offset between the sensor and the blade (a
-    constant shift, which the nudge corrects), the wrong mat (`TG3` for
-    `TG11`, corrected), and a print that came out scaled (a shift that grows
-    across the sheet, which nothing here corrects). Which it is needs the
-    shift measured at the left and the right of one sheet;
+    thirteen blocks were cut. The cut was right at the top of the sheet and
+    further right the further down it went. By the artist's eye, on an A4
+    sheet with a 3.6 mm margin round each sticker, the left cut line just
+    crossed into the drawing in the bottom row, 180 to 245 mm below the top
+    marks: about 1.5 to 1.7 mm per 100 mm, a little under a degree;
+  - why. A drift that grows down the sheet is not a sensor to blade offset
+    (constant) and not a scaled print (which grows across the sheet). The
+    candidates are under `JobSettings::lean` above. What would tell a turned
+    sheet from a sideways creep is whether the right column is also cut
+    higher or lower than the left, which nobody has looked at;
   - every machine but the Portrait 4, and the `Cameo3` and `Older` blocks
     whole;
   - whether marks shorter than 20 mm are found, and at which line width;
