@@ -2299,11 +2299,14 @@ undo entry.
 #### Print and cut
 
 `umber-core::sheet` is where the marks are, `umber-core::printsheet` is the PDF,
-`umber-core::cutjob` is the bytes, `umber-app::cutter` is the conversation, the
-link and the worker, and `cutterdlg.rs` is the form. The design is
-`docs/superpowers/specs/2026-11-26-print-and-cut-design.md`. **Nobody has run
-any of the machine half against a Silhouette**, and every rule below about the
-conversation is a rule about a scripted fake until somebody has.
+`umber-core::machine` is the table of cutters, `umber-core::cutjob` is the
+bytes, `umber-app::cutter` is the conversation, the link and the worker,
+`cutterdlg.rs` is the form and `marksdlg.rs` is the mark length pop-up. The
+designs are `docs/superpowers/specs/2026-11-26-print-and-cut-design.md` and
+`2026-11-29-cutter-machines-design.md`. **One machine has been run, a
+Portrait 4, with 0.1.11**: it was found, the marks were found, and it cut, too
+far to the right. Every other machine in the table is untried, and so is
+everything 0.1.12 changed.
 
 - **The marks come from one function, `sheet::Marks`, and three things read
   it**: the canvas overlay (`ui::sheet_marks`), the print sheet (`fills`) and
@@ -2313,10 +2316,24 @@ conversation is a rule about a scripted fake until somebody has.
   and nothing on screen would say so. The geometry is one layout, `INSET_MM`
   10 in from every edge, a square at the top left and an L at the other two
   corners, and a page is refused with a sentence (`NoMarks`) unless the span is
-  at least `MIN_SPAN_MM` (60) both ways and at most `MAX_CUT_WIDTH_MM` (203)
-  across. An L is two filled rectangles, not a stroke, so no viewer's caps or
+  at least `MIN_SPAN_MM` (60) both ways. How wide a page may be is the
+  machine's, so it is `cutjob::plan` that refuses a span past
+  `Machine::width_mm`, not the sheet. An L is two filled rectangles, not a stroke, so no viewer's caps or
   joins can move the corner the sensor aims at. `keep_clear` is the three
   corners artwork must stay out of, drawn on the canvas as an outline.
+- **The marks' length is the document's, 5 to 20 mm, and the line follows
+  it.** `Document::mark_mm` defaults to 20 and `sheet::arm_within` is the one
+  clamp every reader goes through. Silhouette publishes no limits; 5 to 20 mm
+  with a 0.3 to 1.0 mm line is what Graphtec's CE5000 manual states for the
+  same sensor family, and that is the range. `Marks::stroke` is 0.5 mm, and
+  1.0 mm below `THICK_BELOW_MM` (12), so a short mark gives the sensor more to
+  find; the job's `TB51` and `TB53` carry the same two figures the PDF printed.
+  It is saved as `umber-regmark-mm` beside the flag and only when it is not 20,
+  so a document at the default is byte for byte what it was.
+  `SaveDocument::marks` is an `Option<f32>` for that reason. `marksdlg` is
+  raised by `toggle_sheet_marks` when the marks go on, paints no backdrop
+  because the rail is judged against the page behind it, and holds no state:
+  the rail writes the document.
 - **The document is the sheet, and millimetres come from `dpi`.**
   `mm_per_pixel` is the one conversion. `Document::marks` is a flag, saved as
   `umber-regmarks` on `<image>` and only when set, and it does **not** raise
@@ -2348,22 +2365,44 @@ conversation is a rule about a scripted fake until somebody has.
   by ETX. With marks the origin is the top left mark's corner, because the
   machine has measured where the square really sits. A job is refused, whole,
   for Ink, for marks asked of a page without them, for a point outside the cut
-  area (with marks) or off the page or past 203 mm across (without), for no
-  paths of the role, and past `MAX_POINTS` counted with passes. One path skipped
+  area (with marks) or off the page or past the machine's width (without), for
+  a machine with no mark sensor asked for marks, for no paths of the role, and past `MAX_POINTS` counted with passes. One path skipped
   is a sheet thrown away, so it is never skipped. **The clamp extent and the
   `Z` command share one binding**: without marks the rounding clamp used the
-  page width while `Z` declared the width capped at 203 mm, so a point admitted
+  page width while `Z` declared the width capped at the machine's, so a point admitted
   on the half-unit edge tolerance rounded to 4061 after `Z5940,4060`. `SO0` is
   deliberately not sent: it moves the origin for the next job, which a roll
   feed wants and a print-and-cut sheet does not. Do not "tidy" a command.
-- **The cutting mat is `TG3`, and no mat is `TG0`.** `JobSettings::mat`
-  defaults to on, because a sticker sheet is normally stuck to the Portrait's
-  8 by 12 inch mat, and the reference implementation's number for that mat is
-  3; it is per role, and the log header records it. It is the only thing the
-  reference sends differently for the two: `FN0` and `TB50,0` follow either way.
-  Its boundary differs too (`Z6096,4064`, the mat's 12 by 8 inches, where Umber
-  sends the page clamped to 203 mm), and that was deliberately not copied: the
-  page is the smaller, and a blade is not sent past the sheet it is cutting.
+- **A job is planned for one machine, out of `machine::Machine::ALL`.** The
+  table is nineteen rows: USB ids, name, `Family`, cut width, the mats it
+  takes, its pressure and speed ceilings, whether it has a mark sensor, and
+  `tried`, which is false on every row. `plan` takes the `&Machine` and the
+  job keeps it, so the setup block, the clamp and the log header cannot be
+  about different machines. `Family` decides the setup block and is matched
+  exhaustively: `Cameo4` (the Cameo 4 line and the Portrait 3 and 4) is the
+  block 0.1.11 sent, `Cameo3` reorders it and sends `J1`, and `Older` sends
+  the short unsuffixed commands (`FW300`, `!s`, `FXp`, `FY1`) and then an
+  `area_block` after the marks step. Each is pinned as a literal. They are
+  the reference implementation's sequences read off `Graphtec.py`, and **only
+  the Cameo4 one has met a machine**.
+- **The mat is the machine's own, and that was a defect in 0.1.11.**
+  `Machine::mat_for` picks the mat by the page, `Mat::code` is the `TG`
+  number, and no mat is `TG0`. 0.1.11 told the Portrait 4 it had the
+  Portrait 3's 8 by 12 inch mat (`TG3`) and capped it at 203 mm; it has an
+  8.5 by 12 inch mat (`TG11`) and reaches 216 mm. Whether that is what moved
+  the cut to the right is not known. `Older` machines are sent no mat command
+  and the dialog says so. The boundary `Z` is still the page, clamped to the
+  machine's width, not the mat's size: a blade is not sent past the sheet.
+- **`JobSettings::nudge` moves every point, in tenths of a millimetre, right
+  and down.** It is applied after the area checks, so it cannot make a refused
+  job legal or a legal one refused, and the result is clamped to the area. It
+  exists because the reference implementation's own README says some machines
+  have an offset between the mark sensor and the knife that has to be
+  measured and compensated, which Studio calls calibration. `MAX_NUDGE` is
+  10 mm. The dialog's two rails are "Move right" and "Move down", so a cut
+  1 mm too far right wants Move right at -1.0. It is one figure for both roles,
+  kept in the preferences as `cutter_nudge` (written only when set) because it
+  describes the machine on the desk, and the log header states it.
 - **The blade depth is `TF<d>,1`, last in the setup, and only for a cut.**
   `JobSettings::depth` is `None` by default and then the setup block is byte
   for byte what it was before the field existed; `Some(d)` is clamped to
@@ -2409,10 +2448,22 @@ conversation is a rule about a scripted fake until somebody has.
     `Unconfirmed` and never "failed": reading it as a failed job is how a sheet
     gets cut twice. `Failure::sentence`'s match over the error is exhaustive so
     a new variant has to say which it is.
-- **`UsbPrint` opens the stock driver.** It enumerates the USBPRINT device
-  interface class `{28d78fad-5a12-11d1-ae5b-0000f803a8c2}` and takes the path whose second `#` field
-  carries `vid_0b4d&pid_113a`, so no driver is replaced and Silhouette Studio
-  keeps working. The open is exclusive (share 0), so Studio must be closed, and
+- **Detection is `UsbPrint::detect`, and what it found is a `Device`.** It
+  enumerates the USBPRINT device interface class
+  `{28d78fad-5a12-11d1-ae5b-0000f803a8c2}`, reads the vendor and product out
+  of each path's second `#` field (`ids_of`, pure and tested), and answers
+  `Found::Known(&Machine)` or `Found::Unknown` for a Silhouette the table does
+  not hold, which is named on the card and never driven. `cutter::pick` is the
+  one rule for which device a job means: the chosen path while it is plugged
+  in, else the first known one. The dialog rescans once a second while idle
+  (`CutterForm::rescan`, never under a job, and `scan` is `None` under test so
+  no test touches the platform), draws a card naming the machine, its width
+  and its mat with an "untried" caption, and a picker when there are several.
+  Send and Check are disabled with no machine. `spend_cutter_request` detects
+  again, and refuses if the machine now plugged in is not the model the job
+  was planned for, because the bytes are that model's.
+- **`UsbPrint::open` takes the path and opens the stock driver**, so no driver
+  is replaced and Silhouette Studio keeps working. The open is exclusive (share 0), so Studio must be closed, and
   a sharing violation, access denied or `ERROR_BUSY` is `Busy` with that
   sentence. **One read is kept outstanding for the whole session and is
   cancelled only on close**, which is what the one report of this route working
@@ -2442,18 +2493,21 @@ conversation is a rule about a scripted fake until somebody has.
   every test hands `Worker::start` an opener of its own.
 - **Not yet verified on hardware**, and the release that carries this exists so
   the artist can find out:
-  - whether USBPRINT opens and answers at all. **The artist's machine is a
-    Portrait 4** (`pid_113f`), not the Portrait 3 everything here was written
-    for, and 0.1.10 listed it as found and then reported none, because
-    `open` matched one product id. `cutter::MODELS` is the list now. The
-    Portrait 4 is driven as a Portrait 3: 203 mm across where it reaches 216,
-    and `TG3` where the reference's 8.5 by 12 inch mat is `TG11`;
-  - which way round a sheet goes in, and whether `y,x` lands as expected;
-  - whether printed marks are found at 10 mm inset with a search origin of zero
-    and a 0.5 mm stroke;
+  - **what is known**: on the artist's Portrait 4 with 0.1.11, USBPRINT
+    opened, `ESC EOT` answered, 20 mm marks at 10 mm inset were found, and
+    thirteen blocks were cut. The cut landed too far right, by an amount
+    nobody has measured;
+  - why. The candidates are an offset between the sensor and the blade (a
+    constant shift, which the nudge corrects), the wrong mat (`TG3` for
+    `TG11`, corrected), and a print that came out scaled (a shift that grows
+    across the sheet, which nothing here corrects). Which it is needs the
+    shift measured at the left and the right of one sheet;
+  - every machine but the Portrait 4, and the `Cameo3` and `Older` blocks
+    whole;
+  - whether marks shorter than 20 mm are found, and at which line width;
   - whether the machine corrects for a print that came out slightly scaled;
   - the pressure and speed that suit sticker paper;
-  - what the machine does with `TG3` and with `TG0`, on the mat and off it;
+  - what the machine does with `TG11` and with `TG0`, on the mat and off it;
   - whether one read left outstanding across every poll behaves on the real
     driver, and whether its cancel on close completes;
   - whether `ESC EOT` answers at all;

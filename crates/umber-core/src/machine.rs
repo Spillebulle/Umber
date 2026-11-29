@@ -203,8 +203,9 @@ impl Machine {
         Machine {
             holders: 1,
             // An artist's Portrait 4 is the one machine Umber has been
-            // pointed at. It answered to its id; what it cut is not yet
-            // known, so this stays false until a cut is reported.
+            // pointed at. With 0.1.11 it found the marks and cut, too far
+            // to the right, under the Portrait 3's mat. This stays false
+            // until a cut is reported landing where it was drawn.
             ..row(
                 VENDOR,
                 0x113f,

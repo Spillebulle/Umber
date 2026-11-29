@@ -225,20 +225,31 @@ in millimetres. Each piece of artwork gets a line of its own.
 
 ## Print and cut
 
-Umber can make stickers with a **Silhouette Portrait 3 or 4**. Draw the cut lines on
-a vector layer with the Path tool or Trace outline, then switch on
-**File → Registration marks**. Keep artwork out of the three outlined corners,
-because that is where the cutter looks.
+Umber can make stickers with a **Silhouette cutter**. Draw the cut lines on a
+vector layer with the Path tool or Trace outline, then switch on
+**File → Registration marks** and set how long the marks are. Keep artwork out
+of the three outlined corners, because that is where the cutter looks.
 
 **File → Export print sheet…** writes a PDF of the picture at its real size,
 with the marks on it. Print it at 100%, with no fit to page, or the cuts will not
 line up.
 
-Load the printed sheet and choose **File → Send to cutter…**. Pick Cut or Plot,
-the pressure, the speed and the number of passes, say whether the sheet is on
-the cutting mat, and send. A blade depth can be set for the AutoBlade.
-**Check connection** asks the cutter who it is without moving anything. Close
-Silhouette Studio while Umber uses the machine.
+Load the printed sheet and choose **File → Send to cutter…**. Umber finds the
+machine that is plugged in and shows which one it is. Pick Cut or Plot, the
+pressure, the speed and the number of passes, say whether the sheet is on the
+cutting mat, and send. **Check connection** asks the cutter who it is without
+moving anything. Close Silhouette Studio while Umber uses the machine.
+
+If the cuts land a little to one side of the print, **Move right** and
+**Move down** shift every cut to match. Umber remembers them.
+
+| Family | Machines |
+|---|---|
+| Portrait | Portrait, Portrait 2, Portrait 3, Portrait 4 |
+| Cameo | Cameo, Cameo 2, Cameo 3, Cameo 4, Cameo 4 Plus, Cameo 4 Pro, Cameo 5, Cameo 5 Plus, Cameo 5 Alpha, Cameo 5 Alpha Plus, Cameo Pro Mk II |
+| Older | Silhouette SD, Craft Robo CC200-20, Craft Robo CC300-20 |
+
+Only the Portrait 4 has been tried so far.
 
 ## Colour
 
@@ -436,8 +447,8 @@ a speed-derived approximation, and a mouse always paints at full pressure.
   but you cannot yet draw freehand and have it fitted to a curve, or choose
   points on more than one path at once. Lines that look like brush strokes and
   stay editable are further off still.
-- **Sending to a cutter is new and has not been tried on a real machine yet.**
-  It works on Windows only, and with a Silhouette Portrait 3 or 4 and nothing else.
+- **Sending to a cutter is new.** It works on Windows only. A Portrait 4 has
+  cut with it, a little to one side. Every other Silhouette is untried.
   Start with Check connection, then a pen on plain paper. Printing is done by
   exporting the PDF and printing that, not from inside Umber.
 - **Picking a colour from outside the window is Windows only.** Inside the

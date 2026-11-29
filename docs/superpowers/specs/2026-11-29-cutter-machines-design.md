@@ -124,3 +124,19 @@ The table against the reference's ids, widths and mats as a literal. Detection
 from paths, as `is_cutter` is tested now. Every family's setup block as a
 literal. Mat choice for each paper on each machine. The mark length through the
 overlay, the PDF and `TB51` from one value. None of it reaches a machine.
+
+## As built
+
+Three things differ from the above.
+
+- The mark length runs from **5 to 20 mm**, not 8 to 20. Graphtec's CE5000
+  manual gives 5 to 20 mm for the same sensor family and nothing found gives a
+  reason to stop at 8.
+- There is no `MarkStyle`. The document keeps `marks: bool` and gains
+  `mark_mm: f32`, and the file writes `umber-regmark-mm` beside the flag only
+  when it is not 20. A second field is what leaves every existing reader of
+  the flag alone.
+- The job gained an **alignment**, `JobSettings::nudge`, after the first real
+  cut landed too far right. It is not in the design because the design was
+  written before that cut.
+
