@@ -2533,9 +2533,19 @@ everything 0.1.12 changed.
   - how many replies the marks search actually sends;
   - whether the tool is left down on the sheet after an error, since the end
     block is not sent then;
-  - the non-Windows build of `cutter.rs`, which nobody here can compile and CI
-    checks;
-  - and quitting Umber mid-job, which the close prompt does not yet know about.
+  - whether `TB51` is the mark's length and `TB53` its line width, as the
+    reference sends them and Umber follows, or the other way round, as
+    py_silhouette sends them (`TB51` thickness, `TB53` length, then
+    `TB54,0,0` and `TB123,h,w,117,75`). Both are reported to find marks. A
+    machine told the wrong line width might misplace an L's corner, which is
+    a fourth candidate for the lean;
+  - and the non-Windows build of `cutter.rs`, which nobody here can compile
+    and CI checks.
+- **Umber may not be closed while a job is in flight.**
+  `CutterForm::close_refusal` is asked first in `CloseRequested` and raises a
+  notice instead of exiting. The machine goes on cutting what it holds, so a
+  close mid-job would leave it moving with no end block and no Stop. The
+  update's own exit does not ask, and cannot be reached under the busy modal.
 - **The protocol facts are inkscape-silhouette's** (fablabnbg, GPL-2.0-or-later,
   which Umber's licence may build on): `Graphtec.py`, `Commands.md` and
   `docs/cameo4-usbprint-observations.md`. Reimplemented, nothing copied.

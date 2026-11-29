@@ -6270,6 +6270,14 @@ impl UmberApp {
             // until each one with unsaved work has been accounted for — and the
             // question has to be answerable with "actually, no".
             WindowEvent::CloseRequested => {
+                // A cutter mid-job goes on cutting what it was sent, so the
+                // close waits for it. Before anything is settled or asked:
+                // nothing about the documents changes for a close refused.
+                if let Some(notice) = self.editor.cutter.close_refusal() {
+                    self.editor.notice = Some(notice);
+                    gfx.window.request_redraw();
+                    return;
+                }
                 // A path being drawn becomes a layer first, so a kept path is
                 // unsaved work the prompt below asks about.
                 self.editor.settle_before_quitting();

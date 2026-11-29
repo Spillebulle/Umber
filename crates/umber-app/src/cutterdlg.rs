@@ -307,6 +307,27 @@ impl CutterForm {
         working || self.worker.is_some()
     }
 
+    /// Why Umber may not be closed right now, where a job is in flight.
+    ///
+    /// The machine holds up to a kilobyte of moves and goes on cutting them
+    /// whatever happens to Umber, so closing mid-job leaves the blade moving
+    /// with nothing sending the end block that lifts it, and nothing on
+    /// screen to stop it. The close is refused instead, and the sentence says
+    /// what to do: Stop is in the dialog, which cannot be closed while busy.
+    pub fn close_refusal(&self) -> Option<tabs::Notice> {
+        self.busy().then(|| tabs::Notice {
+            title: "The cutter is still working".to_string(),
+            lines: vec![
+                "Umber stays open until the cutter has finished. Closing now would leave \
+                 the machine moving with nothing to stop it."
+                    .to_string(),
+                "To end the job early, press Stop in the cutter dialog and wait for the \
+                 machine to finish the part it was already sent."
+                    .to_string(),
+            ],
+        })
+    }
+
     /// The summary line and whether it is a refusal, planned again only when
     /// something it depends on has changed.
     fn summary(&mut self, layers: &LayerStack, doc: &Document) -> (&str, bool) {
@@ -1579,6 +1600,24 @@ mod tests {
         assert!(!shot.has(NO_MARKS), "{:?}", shot.words());
         h.click(&mut ed, shot.toggles[0].center());
         assert!(!ed.cutter.settings().use_marks, "a live switch did nothing");
+    }
+
+    #[test]
+    fn umber_may_not_be_closed_while_a_job_is_in_flight() {
+        let mut ed = opened();
+        assert!(ed.cutter.close_refusal().is_none());
+        for phase in [
+            CutterPhase::Checking,
+            CutterPhase::Sending(Stage::Cutting { block: 0, of: 3 }),
+            CutterPhase::Stopping,
+        ] {
+            ed.cutter.phase = phase;
+            let notice = ed.cutter.close_refusal().expect("a job refuses the close");
+            assert!(notice.lines.iter().any(|l| l.contains("Stop")));
+            assert!(!notice.lines.iter().any(|l| l.contains('\u{2014}')));
+        }
+        ed.cutter.phase = CutterPhase::Idle;
+        assert!(ed.cutter.close_refusal().is_none());
     }
 
     #[test]
