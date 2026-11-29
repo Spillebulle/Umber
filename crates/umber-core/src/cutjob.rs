@@ -32,7 +32,8 @@ use glam::Vec2;
 
 use crate::document::Document;
 use crate::layer::LayerStack;
-use crate::sheet::{MAX_CUT_WIDTH_MM, Marks, mm_per_pixel};
+use crate::machine::{Family, Machine, Mat};
+use crate::sheet::{Marks, mm_per_pixel};
 use crate::trace::ring_area;
 use crate::vector::{Path, PathRole};
 
@@ -45,8 +46,6 @@ pub const ETX: u8 = 0x03;
 pub const FLATTEN_MM: f32 = 0.05;
 /// The most points one job may send, passes included.
 pub const MAX_POINTS: usize = 200_000;
-/// The longest media the machine is told about.
-pub const MAX_LENGTH_MM: f32 = 18290.0;
 /// The most bytes in one write to the machine.
 pub const BLOCK_BYTES: usize = 1024;
 
@@ -67,14 +66,27 @@ pub struct JobSettings {
     pub speed: u8,
     /// How many times every path is followed, `1..=5`.
     pub passes: u8,
-    /// Whether the sheet is stuck to the Portrait's 8 by 12 inch cutting mat
-    /// rather than fed in bare. Sent as the mat number the reference
-    /// implementation uses for it, `TG3`, or `TG0` for no mat.
+    /// Whether the sheet is stuck to a cutting mat rather than fed in bare.
+    /// Which mat is the machine's to say ([`Machine::mat_for`]): it is sent
+    /// as that mat's number, or `TG0` for none. A machine that is never told
+    /// about a mat ignores this.
     pub mat: bool,
     /// The AutoBlade's depth, `0..=10`, or `None` to leave the blade as it
     /// was last set. Sent only for a cut: a pen has no blade.
     pub depth: Option<u8>,
+    /// How far every point is moved, right and down, in tenths of a
+    /// millimetre, each within [`MAX_NUDGE`].
+    ///
+    /// A machine finds the marks with a sensor that sits beside the blade,
+    /// and how far beside is a property of the one machine: the reference
+    /// implementation has the same pair of offsets for the same reason, and
+    /// Silhouette Studio calls it calibration. The first cut on a Portrait 4
+    /// landed to the right of its print. Zero is the exact identity.
+    pub nudge: (i16, i16),
 }
+
+/// The furthest a job may be nudged either way, in tenths of a millimetre.
+pub const MAX_NUDGE: i16 = 100;
 
 impl JobSettings {
     /// The starting point for a role: a blade presses harder and moves slower
@@ -93,6 +105,7 @@ impl JobSettings {
             passes: 1,
             mat: true,
             depth: None,
+            nudge: (0, 0),
         }
     }
 
@@ -107,12 +120,21 @@ impl JobSettings {
 
     /// These settings inside what the machine accepts. A value it does not
     /// take is not something to send and hope.
-    fn clamped(&self) -> JobSettings {
+    pub fn clamped(&self, machine: &Machine) -> JobSettings {
         JobSettings {
-            pressure: self.pressure.clamp(1, 33),
-            speed: self.speed.clamp(1, 10),
+            pressure: self.pressure.clamp(1, machine.max_pressure),
+            speed: self.speed.clamp(1, machine.max_speed),
             passes: self.passes.clamp(1, 5),
-            depth: self.depth.map(|d| d.min(10)),
+            nudge: (
+                self.nudge.0.clamp(-MAX_NUDGE, MAX_NUDGE),
+                self.nudge.1.clamp(-MAX_NUDGE, MAX_NUDGE),
+            ),
+            // A machine whose blade is not set from here is not sent a depth.
+            depth: if machine.autoblade {
+                self.depth.map(|d| d.min(10))
+            } else {
+                None
+            },
             ..*self
         }
     }
@@ -130,7 +152,9 @@ pub enum JobRefusal {
     /// A path leaves the page.
     OutsidePage,
     /// A path reaches past the widest the machine can cut.
-    PageTooWide,
+    PageTooWide(&'static str, f32),
+    /// Marks were asked for and this machine does not read them.
+    NoMarkSensor(&'static str),
     /// Marks were asked for and this document has none.
     NoMarks,
     /// More points than one job may send.
@@ -163,9 +187,11 @@ impl JobRefusal {
                 "A path goes past the edge of the page or further than the machine can feed. Move it inside and send again."
                     .to_string()
             }
-            JobRefusal::PageTooWide => {
-                "A path reaches further across than the cutter can, which is 203 mm from the left edge."
-                    .to_string()
+            JobRefusal::PageTooWide(name, width) => format!(
+                "This reaches further across than the {name} can cut, which is {width} mm. Make it narrower and send again."
+            ),
+            JobRefusal::NoMarkSensor(name) => {
+                format!("The {name} does not read registration marks. Send without them.")
             }
             JobRefusal::NoMarks => {
                 "This document has no registration marks. Turn them on and print the sheet, or send without them."
@@ -223,6 +249,10 @@ pub fn paths_of(stack: &LayerStack, role: PathRole) -> Vec<&Path> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Job {
     settings: JobSettings,
+    /// The machine the job was planned for.
+    machine: Machine,
+    /// The mat the machine is told about, where the sheet is on one.
+    mat: Option<Mat>,
     /// Media size in machine units, `(length, width)`.
     media: (i64, i64),
     /// The span between the marks in machine units, `(y, x)`, where marks are used.
@@ -236,19 +266,39 @@ pub struct Job {
 ///
 /// `paths` may hold paths of any role; only those of `settings.role` are
 /// considered, so a caller can hand over everything it has.
-pub fn plan(paths: &[&Path], settings: &JobSettings, page: &Page) -> Result<Job, JobRefusal> {
-    let settings = settings.clamped();
+///
+/// **The job is planned for one machine.** How far across a point may be, how
+/// long the media is, which mat is declared and what the force and speed are
+/// clamped to are all that machine's, and the commands it is sent are its
+/// family's. Planned for the wrong machine, a job is a blade sent past the bed
+/// or a mat the machine does not have.
+pub fn plan(
+    paths: &[&Path],
+    settings: &JobSettings,
+    page: &Page,
+    machine: &Machine,
+) -> Result<Job, JobRefusal> {
+    let settings = settings.clamped(machine);
     match settings.role {
         PathRole::Cut | PathRole::Plot => {}
         PathRole::Ink => return Err(JobRefusal::InkRole),
     }
     let marks = if settings.use_marks {
-        Some(page.marks.ok_or(JobRefusal::NoMarks)?)
+        if !machine.marks {
+            return Err(JobRefusal::NoMarkSensor(machine.name));
+        }
+        let marks = page.marks.ok_or(JobRefusal::NoMarks)?;
+        // The page admitted its marks without knowing the machine, so how far
+        // apart the machine can find them is asked here.
+        if marks.span.x > machine.width_mm {
+            return Err(JobRefusal::PageTooWide(machine.name, machine.width_mm));
+        }
+        Some(marks)
     } else {
         None
     };
-    let media_length_mm = page.size_mm.y.min(MAX_LENGTH_MM);
-    let width_mm = page.size_mm.x.min(MAX_CUT_WIDTH_MM);
+    let media_length_mm = page.size_mm.y.min(machine.length_mm);
+    let width_mm = page.size_mm.x.min(machine.width_mm);
 
     // Where a point may be, where coordinates are counted from, and how far
     // they reach, all in millimetres.
@@ -295,14 +345,18 @@ pub fn plan(paths: &[&Path], settings: &JobSettings, page: &Page) -> Result<Job,
                 // With marks the page admitted them, so the cut area already
                 // fits the machine; without, only a path can say it is too wide.
                 if p.x > width_mm + EDGE_MM {
-                    return Err(JobRefusal::PageTooWide);
+                    return Err(JobRefusal::PageTooWide(machine.name, machine.width_mm));
                 }
             }
         }
 
+        // The nudge moves where the blade goes, after the paths have been
+        // judged where they were drawn: a calibration must not turn a job
+        // that fits into one that is refused.
+        let nudge = Vec2::new(f32::from(settings.nudge.0), f32::from(settings.nudge.1)) * 0.1;
         let mut units: Vec<(i64, i64)> = Vec::with_capacity(flat.len());
         for &p in &flat {
-            let q = (p - origin) * UNITS_PER_MM;
+            let q = (p - origin + nudge) * UNITS_PER_MM;
             // Clamped because a point admitted on the edge tolerance can round
             // to one unit outside, and a blade is never sent past its media.
             let u = (
@@ -342,8 +396,15 @@ pub fn plan(paths: &[&Path], settings: &JobSettings, page: &Page) -> Result<Job,
         })
         .sum();
 
+    let mat = if settings.mat {
+        machine.mat_for((page.size_mm.x, page.size_mm.y))
+    } else {
+        None
+    };
     Ok(Job {
         settings,
+        machine: *machine,
+        mat,
         media: (
             (media_length_mm * UNITS_PER_MM).round() as i64,
             (width_mm * UNITS_PER_MM).round() as i64,
@@ -367,38 +428,139 @@ fn command(out: &mut Vec<u8>, text: &str) {
 
 impl Job {
     /// Media, force, speed and the tool, sent before anything moves.
+    ///
+    /// **Three families, three blocks**, by an exhaustive match, and each is
+    /// pinned as a literal. The Cameo 4's is what Umber has always sent. The
+    /// other two are the reference implementation's commands for those
+    /// machines, in its order, and nobody here has seen a machine take them.
     pub fn setup_block(&self) -> Vec<u8> {
         let s = &self.settings;
         let (len, wid) = self.media;
-        // The blade sits behind the pen axis and has to be swung round a
-        // corner; a pen does not, and offsetting one draws every corner wrong.
-        let tool = match s.role {
-            PathRole::Cut => "FC18,1,1",
-            PathRole::Plot | PathRole::Ink => "FC0,1,1",
+        let blade = match s.role {
+            PathRole::Cut => true,
+            PathRole::Plot | PathRole::Ink => false,
         };
         // The mat is the one thing here the reference sends differently with
         // and without one; what follows it is the same either way.
-        let mat = if s.mat { "TG3" } else { "TG0" };
-        let mut out = Vec::new();
-        for c in [
-            mat.to_string(),
-            "FN0".to_string(),
-            "TB50,0".to_string(),
-            "\\0,0".to_string(),
-            format!("Z{len},{wid}"),
-            format!("FX{},1", s.pressure),
-            format!("!{},1", s.speed),
-            tool.to_string(),
-            "FE0,1".to_string(),
-        ] {
-            command(&mut out, &c);
+        let mat = match self.mat {
+            Some(m) => format!("TG{}", m.code()),
+            None => "TG0".to_string(),
+        };
+        let mut cmds: Vec<String> = Vec::new();
+        match self.machine.family {
+            Family::Cameo4 => {
+                cmds.extend([
+                    mat,
+                    "FN0".to_string(),
+                    "TB50,0".to_string(),
+                    "\\0,0".to_string(),
+                    format!("Z{len},{wid}"),
+                ]);
+                // A machine with two holders is told which one; the Portraits
+                // have one and are not.
+                if self.machine.selects_tool() {
+                    cmds.push("J1".to_string());
+                }
+                cmds.extend([
+                    format!("FX{},1", s.pressure),
+                    format!("!{},1", s.speed),
+                    // The blade sits behind the pen axis and has to be swung
+                    // round a corner; a pen does not, and offsetting one
+                    // draws every corner wrong.
+                    if blade { "FC18,1,1" } else { "FC0,1,1" }.to_string(),
+                    "FE0,1".to_string(),
+                ]);
+                // The AutoBlade's depth, last, where the reference sends it:
+                // after the force, the speed, the offset and the lift.
+                if let Some(d) = s.blade_depth() {
+                    cmds.push(format!("TF{d},1"));
+                }
+            }
+            Family::Cameo3 => {
+                cmds.extend([
+                    mat,
+                    "FN0".to_string(),
+                    "TB50,0".to_string(),
+                    "\\0,0".to_string(),
+                    format!("Z{len},{wid}"),
+                    "J1".to_string(),
+                    format!("!{},1", s.speed),
+                    format!("FX{},1", s.pressure),
+                ]);
+                if !blade {
+                    cmds.push("FC0,1,1".to_string());
+                }
+                cmds.push("FE0,1".to_string());
+                if blade {
+                    cmds.extend(["FC0,1,1".to_string(), "FC18,1,1".to_string()]);
+                }
+                if let Some(d) = s.blade_depth() {
+                    cmds.push(format!("TF{d},1"));
+                }
+            }
+            Family::Older => {
+                cmds.extend([
+                    // Media 300 is the reference's "custom": take the force
+                    // and speed that follow rather than a preset's.
+                    "FW300".to_string(),
+                    format!("!{}", s.speed),
+                    format!("FX{}", s.pressure),
+                    if blade { "FC18" } else { "FC0" }.to_string(),
+                ]);
+                // The Portrait 2 is the one older machine with an AutoBlade,
+                // and it needs its tool selected before the depth takes.
+                if let Some(d) = s.blade_depth() {
+                    cmds.extend(["J1".to_string(), format!("TF{d},1")]);
+                }
+                cmds.extend([
+                    // Track enhancing off.
+                    "FY1".to_string(),
+                    "FN0".to_string(),
+                    "TB50,0".to_string(),
+                ]);
+            }
         }
-        // The AutoBlade's depth, last, where the reference implementation
-        // sends it: after the force, the speed, the offset and the lift.
-        if let Some(d) = s.blade_depth() {
-            command(&mut out, &format!("TF{d},1"));
+        let mut out = Vec::new();
+        for c in &cmds {
+            command(&mut out, c);
         }
         out
+    }
+
+    /// The cutting area, for the machines that are told it after the marks
+    /// have been found rather than before. `None` for the rest, whose setup
+    /// block already carried it.
+    ///
+    /// With marks the area is the span between them, because the machine has
+    /// by then moved its origin to the first mark.
+    pub fn area_block(&self) -> Option<Vec<u8>> {
+        match self.machine.family {
+            Family::Cameo4 | Family::Cameo3 => None,
+            Family::Older => {
+                let (len, wid) = self.span.unwrap_or(self.media);
+                let mut out = Vec::new();
+                for c in [
+                    "\\0,0".to_string(),
+                    format!("Z{len},{wid}"),
+                    "L0".to_string(),
+                    "FE0,0".to_string(),
+                    "FF0,0,0".to_string(),
+                ] {
+                    command(&mut out, &c);
+                }
+                Some(out)
+            }
+        }
+    }
+
+    /// The machine the job was planned for.
+    pub fn machine(&self) -> &Machine {
+        &self.machine
+    }
+
+    /// The mat the machine is told the sheet is on, where it is told.
+    pub fn mat(&self) -> Option<Mat> {
+        self.mat
     }
 
     /// The search for the registration marks, ending with the command that
@@ -471,6 +633,13 @@ impl Job {
 mod tests {
     use super::*;
     use crate::vector::{Node, VectorObject};
+
+    /// Every literal below was written against the Portrait 3, before a job
+    /// was planned for a machine at all. The tests of other machines name
+    /// theirs and call `super::plan`.
+    fn plan(paths: &[&Path], settings: &JobSettings, page: &Page) -> Result<Job, JobRefusal> {
+        super::plan(paths, settings, page, &Machine::PORTRAIT_3)
+    }
 
     /// The brief's notation: `·` is ETX.
     fn etx(s: &str) -> Vec<u8> {
@@ -818,7 +987,7 @@ mod tests {
         let far = path(PathRole::Cut, false, &[(20.0, 20.0), (250.0, 20.0)]);
         assert_eq!(
             plan(&[&far], &cut(false), &wide).unwrap_err(),
-            JobRefusal::PageTooWide
+            JobRefusal::PageTooWide("Portrait 3", 203.0)
         );
     }
 
@@ -870,13 +1039,210 @@ mod tests {
             plan(&[&sq], &cut(true), &a4(false)).unwrap_err(),
             JobRefusal::NoMarks
         );
-        // A document that asks for marks on a page too wide to carry them has none.
+    }
+
+    #[test]
+    fn marks_too_far_apart_for_the_machine_are_refused_by_the_job() {
+        // The page carries its marks whatever cutter it is going to. Whether
+        // this one can find them 280 mm apart is asked here.
+        let sq = square(PathRole::Cut, 20.0, 30.0);
         let wide = page_mm(300, 300, true);
-        assert!(wide.marks.is_none());
+        assert!(wide.marks.is_some());
         assert_eq!(
             plan(&[&sq], &cut(true), &wide).unwrap_err(),
-            JobRefusal::NoMarks
+            JobRefusal::PageTooWide("Portrait 3", 203.0)
         );
+        // The same sheet goes to a machine that reaches across it.
+        let cameo = Machine::find(crate::machine::VENDOR, 0x1137).unwrap();
+        assert!(super::plan(&[&sq], &cut(true), &wide, cameo).is_ok());
+        // Letter, which is why this moved: 195.9 mm between the marks, on a
+        // Portrait.
+        let mut doc = Document::new(2550, 3300).with_marks(true);
+        doc.dpi = 300.0;
+        let letter = Page::of(&doc);
+        let sq = square(PathRole::Cut, 600.0, 900.0);
+        assert!(plan(&[&sq], &cut(true), &letter).is_ok());
+    }
+
+    #[test]
+    fn a_machine_with_no_mark_sensor_is_not_asked_to_find_marks() {
+        let sd = Machine::ALL.iter().find(|m| !m.marks).unwrap();
+        let sq = square(PathRole::Cut, 20.0, 30.0);
+        assert_eq!(
+            super::plan(&[&sq], &cut(true), &page_mm(180, 250, true), sd).unwrap_err(),
+            JobRefusal::NoMarkSensor(sd.name)
+        );
+        assert!(super::plan(&[&sq], &cut(false), &page_mm(180, 250, true), sd).is_ok());
+    }
+
+    fn machine(product: u16) -> &'static Machine {
+        Machine::find(crate::machine::VENDOR, product).unwrap()
+    }
+
+    #[test]
+    fn the_portrait_4_is_told_its_own_mat_and_its_own_width() {
+        // Letter on the 8.5 by 12 inch mat, 216 mm across.
+        let sq = square(PathRole::Cut, 20.0, 30.0);
+        let job = super::plan(
+            &[&sq],
+            &cut(false),
+            &page_mm(216, 279, false),
+            machine(0x113f),
+        )
+        .unwrap();
+        assert_eq!(
+            job.setup_block(),
+            etx("TG11·FN0·TB50,0·\\0,0·Z5580,4320·FX10,1·!5,1·FC18,1,1·FE0,1·")
+        );
+        assert_eq!(job.area_block(), None);
+    }
+
+    #[test]
+    fn a_cameo_4_selects_its_tool_and_takes_the_smallest_mat_that_holds_the_page() {
+        let sq = square(PathRole::Cut, 20.0, 30.0);
+        let depth = JobSettings {
+            depth: Some(4),
+            ..cut(false)
+        };
+        let job = super::plan(&[&sq], &depth, &a4(false), machine(0x1137)).unwrap();
+        assert_eq!(
+            job.setup_block(),
+            etx("TG1·FN0·TB50,0·\\0,0·Z5940,4200·J1·FX10,1·!5,1·FC18,1,1·FE0,1·TF4,1·")
+        );
+        // A page longer than the square mat goes on the long one.
+        let long = super::plan(
+            &[&sq],
+            &cut(false),
+            &page_mm(210, 400, false),
+            machine(0x1137),
+        )
+        .unwrap();
+        assert!(long.setup_block().starts_with(&etx("TG2·")));
+        // And with the mat switched off, none is declared.
+        let bare = JobSettings {
+            mat: false,
+            ..cut(false)
+        };
+        let job = super::plan(&[&sq], &bare, &a4(false), machine(0x1137)).unwrap();
+        assert!(job.setup_block().starts_with(&etx("TG0·")));
+    }
+
+    #[test]
+    fn a_cameo_3_gets_its_own_order() {
+        let sq = square(PathRole::Cut, 20.0, 30.0);
+        let job = super::plan(&[&sq], &cut(false), &a4(false), machine(0x112f)).unwrap();
+        assert_eq!(
+            job.setup_block(),
+            etx("TG1·FN0·TB50,0·\\0,0·Z5940,4200·J1·!5,1·FX10,1·FE0,1·FC0,1,1·FC18,1,1·")
+        );
+        let pen = JobSettings {
+            use_marks: false,
+            ..JobSettings::new(PathRole::Plot)
+        };
+        let sq = square(PathRole::Plot, 20.0, 30.0);
+        let job = super::plan(&[&sq], &pen, &a4(false), machine(0x112f)).unwrap();
+        let setup = String::from_utf8(job.setup_block()).unwrap();
+        assert!(setup.ends_with("FC0,1,1\u{3}FE0,1\u{3}"), "{setup}");
+        assert_eq!(job.area_block(), None);
+    }
+
+    #[test]
+    fn an_older_machine_gets_bare_commands_and_its_area_after_the_marks() {
+        // A Cameo 2: no mat command, no tool number, and the cutting area is
+        // sent once the marks have been found.
+        let sq = square(PathRole::Cut, 20.0, 30.0);
+        let job = super::plan(&[&sq], &cut(false), &a4(false), machine(0x112b)).unwrap();
+        assert_eq!(job.setup_block(), etx("FW300·!5·FX10·FC18·FY1·FN0·TB50,0·"));
+        assert_eq!(
+            job.area_block(),
+            Some(etx("\\0,0·Z5940,4200·L0·FE0,0·FF0,0,0·"))
+        );
+        // With marks the area is the span between them.
+        let job = super::plan(&[&sq], &cut(true), &a4(true), machine(0x112b)).unwrap();
+        assert_eq!(
+            job.area_block(),
+            Some(etx("\\0,0·Z5540,3800·L0·FE0,0·FF0,0,0·"))
+        );
+        // A pen.
+        let sq = square(PathRole::Plot, 20.0, 30.0);
+        let job = super::plan(
+            &[&sq],
+            &JobSettings {
+                use_marks: false,
+                ..JobSettings::new(PathRole::Plot)
+            },
+            &a4(false),
+            machine(0x112b),
+        )
+        .unwrap();
+        let setup = String::from_utf8(job.setup_block()).unwrap();
+        assert!(setup.contains("\u{3}FC0\u{3}FY1\u{3}"), "{setup}");
+    }
+
+    #[test]
+    fn a_blade_depth_goes_only_to_a_machine_that_sets_its_blade() {
+        let sq = square(PathRole::Cut, 20.0, 30.0);
+        let depth = JobSettings {
+            depth: Some(6),
+            ..cut(false)
+        };
+        // The Portrait 2 selects its tool first.
+        let job = super::plan(&[&sq], &depth, &page_mm(200, 280, false), machine(0x1132)).unwrap();
+        assert_eq!(
+            job.setup_block(),
+            etx("FW300·!5·FX10·FC18·J1·TF6,1·FY1·FN0·TB50,0·")
+        );
+        // The first Portrait has no AutoBlade and is sent no depth.
+        let job = super::plan(&[&sq], &depth, &page_mm(200, 280, false), machine(0x1123)).unwrap();
+        assert_eq!(job.setup_block(), etx("FW300·!5·FX10·FC18·FY1·FN0·TB50,0·"));
+    }
+
+    #[test]
+    fn a_nudge_moves_every_point_and_nothing_else() {
+        let line = path(PathRole::Cut, false, &[(50.0, 60.0), (70.0, 60.0)]);
+        let plain = plan(&[&line], &cut(true), &a4(true)).unwrap();
+        assert_eq!(joined(&plain), etx("M1000,800·D1000,1200·"));
+        // 1.5 mm left and 0.5 mm down: thirty units and ten.
+        let moved = JobSettings {
+            nudge: (-15, 5),
+            ..cut(true)
+        };
+        let job = plan(&[&line], &moved, &a4(true)).unwrap();
+        assert_eq!(joined(&job), etx("M1010,770·D1010,1170·"));
+        assert_eq!(job.setup_block(), plain.setup_block());
+        assert_eq!(job.marks_block(), plain.marks_block());
+        // Past its bound it is read at the bound, and it never refuses a job
+        // or sends a point outside the area.
+        let edge = path(PathRole::Cut, false, &[(10.0, 10.0), (200.0, 10.0)]);
+        let far = JobSettings {
+            nudge: (i16::MAX, i16::MIN),
+            ..cut(true)
+        };
+        let job = plan(&[&edge], &far, &a4(true)).unwrap();
+        assert_eq!(joined(&job), etx("M0,200·D0,3800·"));
+    }
+
+    #[test]
+    fn force_and_speed_are_clamped_to_the_machine() {
+        let sq = square(PathRole::Cut, 20.0, 30.0);
+        let high = JobSettings {
+            pressure: 200,
+            speed: 99,
+            ..cut(false)
+        };
+        let alpha = Machine::find(crate::machine::VENDOR_ALPHA, 0x0001).unwrap();
+        let setup = |m: &Machine| {
+            String::from_utf8(
+                super::plan(&[&sq], &high, &page_mm(180, 250, false), m)
+                    .unwrap()
+                    .setup_block(),
+            )
+            .unwrap()
+        };
+        assert!(setup(alpha).contains("FX40,1\u{3}!30,1\u{3}"));
+        assert!(setup(machine(0x1137)).contains("FX33,1\u{3}!30,1\u{3}"));
+        assert!(setup(machine(0x112f)).contains("!10,1\u{3}FX33,1\u{3}"));
+        assert!(setup(machine(0x112b)).contains("!10\u{3}FX33\u{3}"));
     }
 
     #[test]
@@ -982,7 +1348,7 @@ mod tests {
         let job = plan(&[&line], &high, &a4(false)).unwrap();
         assert_eq!(
             job.setup_block(),
-            etx("TG3·FN0·TB50,0·\\0,0·Z5940,4060·FX33,1·!10,1·FC18,1,1·FE0,1·")
+            etx("TG3·FN0·TB50,0·\\0,0·Z5940,4060·FX33,1·!30,1·FC18,1,1·FE0,1·")
         );
         assert_eq!(joined(&job), etx(&"M600,200·D600,1000·".repeat(5)));
     }
@@ -1023,9 +1389,10 @@ mod tests {
                 JobRefusal::InkRole => 3,
                 JobRefusal::OutsideCutArea => 4,
                 JobRefusal::OutsidePage => 5,
-                JobRefusal::PageTooWide => 6,
-                JobRefusal::NoMarks => 7,
-                JobRefusal::TooManyPoints => 8,
+                JobRefusal::PageTooWide(..) => 6,
+                JobRefusal::NoMarkSensor(_) => 7,
+                JobRefusal::NoMarks => 8,
+                JobRefusal::TooManyPoints => 9,
             }
         }
         let all = [
@@ -1035,7 +1402,8 @@ mod tests {
             JobRefusal::InkRole,
             JobRefusal::OutsideCutArea,
             JobRefusal::OutsidePage,
-            JobRefusal::PageTooWide,
+            JobRefusal::PageTooWide("Portrait 3", 203.0),
+            JobRefusal::NoMarkSensor("Silhouette SD"),
             JobRefusal::NoMarks,
             JobRefusal::TooManyPoints,
         ];

@@ -32,8 +32,6 @@ pub const ARM_MM: f32 = 20.0;
 pub const STROKE_MM: f32 = 0.5;
 /// Smallest span the machine will search for marks across.
 pub const MIN_SPAN_MM: f32 = 60.0;
-/// Widest span the machine can hold between marks on its narrowest mat feed.
-pub const MAX_CUT_WIDTH_MM: f32 = 203.0;
 
 /// A rectangle in millimetres from the page's top left.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,10 +55,14 @@ impl RectMm {
 }
 
 /// Why a page cannot carry marks.
+///
+/// There used to be a second reason, too wide for the cutter. How wide a
+/// cutter is belongs to the machine and a page does not know which one it is
+/// going to, so that is asked where the job is planned
+/// (`cutjob::JobRefusal::PageTooWide`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoMarks {
     TooSmall,
-    TooWide,
 }
 
 impl NoMarks {
@@ -69,9 +71,6 @@ impl NoMarks {
         match self {
             NoMarks::TooSmall => {
                 "This page is too small for registration marks. The cutter needs at least 60 mm between them."
-            }
-            NoMarks::TooWide => {
-                "This page is too wide for the cutter. The marks can be at most 203 mm apart, so make the document narrower."
             }
         }
     }
@@ -93,9 +92,6 @@ impl Marks {
         let large_enough = span.x >= MIN_SPAN_MM && span.y >= MIN_SPAN_MM;
         if !large_enough {
             return Err(NoMarks::TooSmall);
-        }
-        if span.x > MAX_CUT_WIDTH_MM {
-            return Err(NoMarks::TooWide);
         }
         Ok(Marks {
             page: Vec2::new(width_mm, height_mm),
@@ -196,11 +192,13 @@ mod tests {
     }
 
     #[test]
-    fn a_page_too_small_or_too_wide_has_no_marks() {
+    fn a_page_too_small_has_no_marks_and_a_wide_one_has() {
         assert_eq!(Marks::for_page(79.9, 200.0), Err(NoMarks::TooSmall));
         assert!(Marks::for_page(80.0, 80.0).is_ok());
-        assert_eq!(Marks::for_page(223.1, 297.0), Err(NoMarks::TooWide));
-        assert!(Marks::for_page(223.0, 297.0).is_ok());
+        // Letter, and a sheet for the widest machine there is. Whether a
+        // cutter reaches that far is the job's to say.
+        assert!(Marks::for_page(215.9, 279.4).is_ok());
+        assert!(Marks::for_page(609.6, 609.6).is_ok());
         assert_eq!(Marks::for_page(f32::NAN, 297.0), Err(NoMarks::TooSmall));
         assert_eq!(Marks::for_page(210.0, f32::NAN), Err(NoMarks::TooSmall));
         assert_eq!(Marks::for_page(-210.0, 297.0), Err(NoMarks::TooSmall));
@@ -233,12 +231,9 @@ mod tests {
     }
 
     #[test]
-    fn both_refusals_say_something_different_and_carry_no_dash() {
-        let (a, b) = (NoMarks::TooSmall.sentence(), NoMarks::TooWide.sentence());
-        assert_ne!(a, b);
-        for s in [a, b] {
-            assert!(!s.is_empty());
-            assert!(!s.contains('\u{2014}'));
-        }
+    fn the_refusal_says_something_and_carries_no_dash() {
+        let s = NoMarks::TooSmall.sentence();
+        assert!(!s.is_empty());
+        assert!(!s.contains('\u{2014}'));
     }
 }

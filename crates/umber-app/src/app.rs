@@ -2988,6 +2988,12 @@ impl UmberApp {
                     self.editor.settle_path_tool_noting();
                     self.drain_path_layers();
                 }
+                if self.editor.cutter.machine().is_none() {
+                    self.editor.cutter.outcome =
+                        Some(Err(crate::cutterdlg::NO_MACHINE.to_string()));
+                    self.request_redraw();
+                    return;
+                }
                 match self
                     .editor
                     .cutter
@@ -3002,11 +3008,26 @@ impl UmberApp {
                 }
             }
         };
-        let open: cutter::Opener = Box::new(|log| {
-            for line in cutter::found_lines(&cutter::UsbPrint::paths()) {
+        // The machine is looked for again at the open, and a job goes only to
+        // the model it was planned for: a cable moved between the plan and
+        // the open must not send a Cameo's width to a Portrait.
+        let chosen = self.editor.cutter.chosen.clone();
+        let planned_for = match &work {
+            Work::Check => None,
+            Work::Send(job) => Some((job.machine().vendor, job.machine().product)),
+        };
+        let open: cutter::Opener = Box::new(move |log| {
+            let devices = cutter::UsbPrint::detect();
+            for line in cutter::found_lines(&devices) {
                 log(line);
             }
-            cutter::UsbPrint::open().map(|link| Box::new(link) as Box<dyn Link + Send>)
+            let device =
+                cutter::pick(&devices, chosen.as_deref()).ok_or(cutter::LinkError::NotFound)?;
+            let ids = device.machine().map(|m| (m.vendor, m.product));
+            if planned_for.is_some() && planned_for != ids {
+                return Err(cutter::LinkError::NotFound);
+            }
+            cutter::UsbPrint::open(&device.path).map(|link| Box::new(link) as Box<dyn Link + Send>)
         });
         let proxy = self.proxy.clone();
         self.editor.cutter.begin(work, open, Timing::REAL, move || {

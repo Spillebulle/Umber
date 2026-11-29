@@ -20,9 +20,10 @@ use umber_core::PathRole;
 use umber_core::cutjob::{self, Job, JobRefusal, JobSettings, Page};
 use umber_core::document::Document;
 use umber_core::layer::LayerStack;
+use umber_core::machine::Machine;
 
 use crate::controls;
-use crate::cutter::{Event, Opener, Stage, Timing, Work, Worker};
+use crate::cutter::{self, Device, Event, Opener, Stage, Timing, Work, Worker};
 use crate::editor::Editor;
 use crate::tabs;
 use crate::theme::{Palette, text};
@@ -51,6 +52,19 @@ const MARKS_DO_NOT_FIT: &str = "This page cannot hold registration marks.";
 const STOPPING: &str = "Stopping. The cutter is finishing the part it was already sent.";
 const BLADE_DEPTH: &str = "For the AutoBlade. Off leaves the blade as it was last set.";
 const MAT: &str = "On when the sheet is stuck to the cutting mat. Off when it is fed in bare.";
+pub(crate) const NO_MACHINE: &str = "No cutter that Umber can drive is connected.";
+const NO_CUTTER: &str = "No cutter found. Plug it in with USB and switch it on.";
+const UNTRIED: &str =
+    "Nobody has reported a cut on this model yet. Start with a pen on plain paper.";
+const NO_MAT_COMMAND: &str = "This model is not told about a mat.";
+const NO_SENSOR: &str = "This model does not read registration marks.";
+const ALIGN: &str = "If a cut lands beside the print, move it here. A cut that landed 1 mm too far \
+                     right wants Move right at -1.0.";
+/// How often the dialog looks for machines while it is up and idle, in
+/// seconds.
+const SCAN_EVERY: f64 = 1.0;
+/// How far the alignment rails reach either way, in millimetres.
+const ALIGN_REACH: f32 = 10.0;
 const HUNG: &str =
     "If this does not finish, copy the log, switch the cutter off, then close Umber.";
 /// How long a check may run before [`HUNG`] is said. A check is three
@@ -92,6 +106,8 @@ struct SummaryKey {
     size: glam::UVec2,
     dpi_bits: u32,
     marks: bool,
+    /// The machine the plan was made for, by its ids.
+    machine: (u16, u16),
 }
 
 struct Summary {
@@ -137,6 +153,22 @@ pub struct CutterForm {
     /// When, on egui's clock, the phase in front began, for a phase with no
     /// button in it.
     waiting_since: Option<(CutterPhase, f64)>,
+    /// Every Silhouette plugged in, as of the last look.
+    pub devices: Vec<Device>,
+    /// The path of the machine the artist picked, where more than one is
+    /// plugged in. One that has been unplugged since is passed over by
+    /// [`cutter::pick`], not forgotten, so it is picked again when it returns.
+    pub chosen: Option<String>,
+    /// When, on egui's clock, the machines were last looked for.
+    scanned_at: Option<f64>,
+    /// How the machines are looked for. `None` looks for nothing, which is
+    /// what a test wants: a test must not depend on what is plugged into the
+    /// machine it runs on.
+    pub scan: Option<fn() -> Vec<Device>>,
+    /// How far every cut is moved, right and down, in tenths of a millimetre.
+    /// One figure for both roles, because it describes the machine's sensor
+    /// and not the tool. Kept in the preferences.
+    pub nudge: (i16, i16),
 }
 
 impl Default for CutterForm {
@@ -157,6 +189,15 @@ impl Default for CutterForm {
             planned: 0,
             last_depth: FIRST_DEPTH,
             waiting_since: None,
+            devices: Vec::new(),
+            chosen: None,
+            scanned_at: None,
+            scan: if cfg!(test) {
+                None
+            } else {
+                Some(cutter::UsbPrint::detect)
+            },
+            nudge: (0, 0),
         }
     }
 }
@@ -187,13 +228,29 @@ impl CutterForm {
         }
     }
 
+    /// The machine a job would go to: the one picked, or the first plugged
+    /// in that Umber drives. `None` where there is none.
+    pub fn machine(&self) -> Option<&'static Machine> {
+        cutter::pick(&self.devices, self.chosen.as_deref()).and_then(Device::machine)
+    }
+
+    /// The machine the summary is planned for. With none plugged in that is
+    /// the widest there is, so the line still counts the paths and never
+    /// refuses a page for a machine nobody has; Send is off without a real
+    /// one, so nothing planned this way is ever sent.
+    fn planning_machine(&self) -> &'static Machine {
+        self.machine().unwrap_or_else(widest_machine)
+    }
+
     /// The settings a job is planned with: marks only where this page can
-    /// hold them, which is what the switch shows when it is disabled.
+    /// hold them and the machine can read them, which is what the switch
+    /// shows when it is disabled.
     fn effective(&self, page: &Page) -> JobSettings {
         let s = self.settings();
         JobSettings {
             role: self.role,
-            use_marks: s.use_marks && page.marks.is_some(),
+            use_marks: s.use_marks && page.marks.is_some() && self.planning_machine().marks,
+            nudge: self.nudge,
             ..s
         }
     }
@@ -203,7 +260,32 @@ impl CutterForm {
     pub fn plan_job(&self, layers: &LayerStack, doc: &Document) -> Result<Job, JobRefusal> {
         let page = Page::of(doc);
         let settings = self.effective(&page);
-        cutjob::plan(&cutjob::paths_of(layers, settings.role), &settings, &page)
+        cutjob::plan(
+            &cutjob::paths_of(layers, settings.role),
+            &settings,
+            &page,
+            self.planning_machine(),
+        )
+    }
+
+    /// Look for machines again where the last look is old enough, and say
+    /// how long until the next one is due. Never while work is in flight: the
+    /// machine is held by the job then and the list cannot change what it
+    /// does.
+    fn rescan(&mut self, now: f64) -> Option<f64> {
+        let scan = self.scan?;
+        if self.busy() {
+            return None;
+        }
+        let due = self.scanned_at.is_none_or(|at| now - at >= SCAN_EVERY);
+        if due {
+            let found = scan();
+            if found != self.devices {
+                self.devices = found;
+            }
+            self.scanned_at = Some(now);
+        }
+        Some(SCAN_EVERY)
     }
 
     /// Whether work is in flight. The dialog cannot be closed while it is.
@@ -225,6 +307,10 @@ impl CutterForm {
             size: doc.size,
             dpi_bits: doc.dpi.to_bits(),
             marks: doc.marks,
+            machine: {
+                let m = self.planning_machine();
+                (m.vendor, m.product)
+            },
         };
         if self.summary.as_ref().is_none_or(|s| s.key != key) {
             self.planned += 1;
@@ -461,6 +547,25 @@ fn shown_vector_layers(layers: &LayerStack) -> u64 {
     h
 }
 
+/// The machine that reaches furthest across, which is what a summary is
+/// planned for while none is plugged in.
+fn widest_machine() -> &'static Machine {
+    Machine::ALL
+        .iter()
+        .max_by(|a, b| a.width_mm.total_cmp(&b.width_mm))
+        .unwrap_or(&Machine::PORTRAIT_3)
+}
+
+/// What the card says under a machine's name: how far across it cuts and
+/// the mat it will be told about for this page.
+fn machine_line(machine: &Machine, job_mat: Option<umber_core::machine::Mat>) -> String {
+    let across = format!("Cuts up to {:.0} mm across.", machine.width_mm);
+    match job_mat {
+        Some(mat) => format!("{across} Mat: {}.", mat.label()),
+        None => across,
+    }
+}
+
 fn left_out_line(n: usize) -> String {
     format!("... {n} lines left out ...")
 }
@@ -473,15 +578,21 @@ fn send_header(job: &Job) -> String {
         Some(d) => format!("blade depth {d}"),
         None => "blade depth not set".to_string(),
     };
+    let mat = match job.mat() {
+        Some(mat) => mat.label().to_string(),
+        None => "off".to_string(),
+    };
     format!(
-        "Send: {}, pressure {}, speed {}, passes {}, {depth}, registration marks {}, cutting mat \
-         {}, {} {}, {:.1} mm",
+        "Send to {}: {}, pressure {}, speed {}, passes {}, {depth}, registration marks {}, \
+         cutting mat {mat}, moved {:.1} mm right and {:.1} mm down, {} {}, {:.1} mm",
+        job.machine().name,
         offered(s.role).unwrap_or("Cut"),
         s.pressure,
         s.speed,
         s.passes,
         if s.use_marks { "on" } else { "off" },
-        if s.mat { "on" } else { "off" },
+        f32::from(s.nudge.0) * 0.1,
+        f32::from(s.nudge.1) * 0.1,
         job.path_count(),
         if job.path_count() == 1 {
             "path"
@@ -547,6 +658,120 @@ fn whole_row(ui: &mut Ui, p: &Palette, label: &str, value: &mut u8, lo: u8, hi: 
     *value = v.round().clamp(f32::from(lo), f32::from(hi)) as u8;
 }
 
+/// A rail for one alignment figure, kept in tenths of a millimetre.
+fn align_row(ui: &mut Ui, p: &Palette, label: &str, tenths: &mut i16) {
+    let span = -ALIGN_REACH..=ALIGN_REACH;
+    let mut v = f32::from(*tenths) * 0.1;
+    widgets::typed_row(
+        ui,
+        p,
+        &mut v,
+        &widgets::Rail {
+            label,
+            span: span.clone(),
+            limit: span,
+            log: false,
+            snap: 0.1,
+            deferred: false,
+            figure: widgets::Figure::new(1.0, " mm", 1),
+        },
+    );
+    *tenths = (v * 10.0)
+        .round()
+        .clamp(-ALIGN_REACH * 10.0, ALIGN_REACH * 10.0) as i16;
+}
+
+/// The card at the head of the dialog: which machine a job would go to.
+///
+/// Drawn from the list the last look found, so it is right as soon as the
+/// dialog opens and follows a machine being plugged in or switched off with
+/// no button to press.
+fn machine_card(
+    ui: &mut Ui,
+    p: &Palette,
+    form: &mut CutterForm,
+    job_mat: Option<umber_core::machine::Mat>,
+) {
+    egui::Frame::NONE
+        .fill(p.control)
+        .stroke(egui::Stroke::new(1.0, p.border))
+        .corner_radius(crate::theme::metrics::RADIUS)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let picked = cutter::pick(&form.devices, form.chosen.as_deref()).cloned();
+            let Some(device) = picked else {
+                // Nothing Umber drives. A Silhouette it does not is named,
+                // so the artist knows the cable is fine.
+                match form.devices.first() {
+                    Some(unknown) => {
+                        line(ui, p, &unknown.name());
+                        ui.add_space(4.0);
+                        caption(
+                            ui,
+                            p,
+                            "Umber does not know this model yet, so nothing is sent to it.",
+                        );
+                    }
+                    None => line(ui, p, NO_CUTTER),
+                }
+                return;
+            };
+            let drivable: Vec<&Device> = form
+                .devices
+                .iter()
+                .filter(|d| d.machine().is_some())
+                .collect();
+            if drivable.len() > 1 {
+                // Two of one model are told apart by their place in the list.
+                let label = |d: &Device| {
+                    let twins = drivable.iter().filter(|o| o.found == d.found).count();
+                    if twins > 1 {
+                        let nth = drivable
+                            .iter()
+                            .filter(|o| o.found == d.found)
+                            .position(|o| o.path == d.path)
+                            .unwrap_or(0);
+                        format!("{} ({})", d.name(), nth + 1)
+                    } else {
+                        d.name()
+                    }
+                };
+                let mut choose = None;
+                widgets::dropdown(
+                    ui,
+                    p,
+                    widgets::Dropdown::new(&label(&device))
+                        .width(widgets::DropdownWidth::Fill)
+                        .outlined(p.control),
+                    |ui| {
+                        for d in &drivable {
+                            if ui
+                                .selectable_label(d.path == device.path, label(d))
+                                .clicked()
+                            {
+                                choose = Some(d.path.clone());
+                            }
+                        }
+                    },
+                );
+                if choose.is_some() {
+                    form.chosen = choose;
+                }
+            } else {
+                heading(ui, p, &device.name());
+            }
+            if let Some(machine) = device.machine() {
+                ui.add_space(4.0);
+                caption(ui, p, &machine_line(machine, job_mat));
+                if !machine.tried {
+                    ui.add_space(4.0);
+                    caption(ui, p, UNTRIED);
+                }
+            }
+        });
+}
+
 /// Draw the Send to cutter dialog, if it is open.
 pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
     if !ed.cutter.open {
@@ -567,6 +792,21 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
         root.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(seconds));
     }
+    // One look a second while the dialog is up and idle, and one frame to
+    // take it. That is not perpetual repainting: it ends with the dialog.
+    if let Some(seconds) = ed.cutter.rescan(root.ctx().input(|i| i.time)) {
+        root.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(seconds));
+    }
+    let machine = ed.cutter.machine();
+    let limits = ed.cutter.planning_machine();
+    // The mat the job would declare, for the card. Asked of the machine
+    // directly so the card can say it while the job itself is refused.
+    let card_mat = if ed.cutter.settings().mat {
+        machine.and_then(|m| m.mat_for((page.size_mm.x, page.size_mm.y)))
+    } else {
+        None
+    };
     let layers = &ed.layers;
     let doc = &ed.doc;
     let form = &mut ed.cutter;
@@ -581,6 +821,8 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
             ui.set_width(WIDTH);
             heading(ui, p, "Send to cutter");
             ui.add_space(12.0);
+            ui.add_enabled_ui(!busy, |ui| machine_card(ui, p, form, card_mat));
+            ui.add_space(12.0);
 
             // Nothing on the form changes a job that is running, so it is
             // not offered as though it might.
@@ -594,7 +836,14 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
                 widgets::segmented(ui, p, &mut form.role, &roles);
                 ui.add_space(12.0);
 
-                if marks_fit {
+                if !limits.marks {
+                    let mut off = false;
+                    ui.add_enabled_ui(false, |ui| {
+                        widgets::toggle_row(ui, p, "Use registration marks", &mut off);
+                    });
+                    ui.add_space(4.0);
+                    caption(ui, p, NO_SENSOR);
+                } else if marks_fit {
                     widgets::toggle_row(
                         ui,
                         p,
@@ -620,20 +869,36 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
                     );
                 }
                 ui.add_space(8.0);
-                widgets::toggle_row(ui, p, "Cutting mat", &mut form.settings_mut().mat);
-                ui.add_space(4.0);
-                caption(ui, p, MAT);
+                if limits.mats.is_empty() {
+                    let mut off = false;
+                    ui.add_enabled_ui(false, |ui| {
+                        widgets::toggle_row(ui, p, "Cutting mat", &mut off);
+                    });
+                    ui.add_space(4.0);
+                    caption(ui, p, NO_MAT_COMMAND);
+                } else {
+                    widgets::toggle_row(ui, p, "Cutting mat", &mut form.settings_mut().mat);
+                    ui.add_space(4.0);
+                    caption(ui, p, MAT);
+                }
                 ui.add_space(12.0);
 
+                // The rails reach as far as this machine does, and a figure
+                // left over from a machine that reached further is brought
+                // in, so what the rail shows is what is sent.
                 let s = form.settings_mut();
-                whole_row(ui, p, "Pressure", &mut s.pressure, 1, 33);
+                s.pressure = s.pressure.clamp(1, limits.max_pressure);
+                s.speed = s.speed.clamp(1, limits.max_speed);
+                whole_row(ui, p, "Pressure", &mut s.pressure, 1, limits.max_pressure);
                 ui.add_space(8.0);
-                whole_row(ui, p, "Speed", &mut s.speed, 1, 10);
+                whole_row(ui, p, "Speed", &mut s.speed, 1, limits.max_speed);
                 ui.add_space(8.0);
                 whole_row(ui, p, "Passes", &mut s.passes, 1, 5);
 
-                // A pen has no blade, so the depth is offered for a cut alone.
+                // A pen has no blade, so the depth is offered for a cut alone,
+                // and only on a machine whose blade is set from here.
                 match form.role {
+                    PathRole::Cut if !limits.autoblade => {}
                     PathRole::Cut => {
                         ui.add_space(12.0);
                         let mut on = form.cut.depth.is_some();
@@ -656,6 +921,15 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
                     }
                     PathRole::Plot | PathRole::Ink => {}
                 }
+
+                ui.add_space(12.0);
+                caption(ui, p, "Alignment");
+                ui.add_space(6.0);
+                align_row(ui, p, "Move right", &mut form.nudge.0);
+                ui.add_space(8.0);
+                align_row(ui, p, "Move down", &mut form.nudge.1);
+                ui.add_space(4.0);
+                caption(ui, p, ALIGN);
             });
             ui.add_space(12.0);
 
@@ -720,7 +994,7 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
                     }
                     controls::button_row(ui, |ui| {
                         let send = ui
-                            .add_enabled_ui(SUPPORTED && !refused, |ui| {
+                            .add_enabled_ui(SUPPORTED && machine.is_some() && !refused, |ui| {
                                 tabs::button(ui, p, "Send", true)
                             })
                             .inner;
@@ -728,7 +1002,7 @@ pub fn show(root: &mut Ui, p: &Palette, ed: &mut Editor) {
                             request = Some(CutterRequest::Send);
                         }
                         let check = ui
-                            .add_enabled_ui(SUPPORTED, |ui| {
+                            .add_enabled_ui(SUPPORTED && machine.is_some(), |ui| {
                                 tabs::button(ui, p, "Check connection", false)
                             })
                             .inner;
@@ -964,8 +1238,27 @@ mod tests {
         }
     }
 
-    /// A4 at 300 dpi with marks, and one cut and one plot square well inside
-    /// them.
+    const GUID: &str = "{28d78fad-5a12-11d1-ae5b-0000f803a8c2}";
+
+    /// A Silhouette on USB with this product id.
+    fn plugged(product: &str, serial: &str) -> Device {
+        cutter::device_of(&format!(
+            "\\\\?\\usb#vid_0b4d&pid_{product}#{serial}#{GUID}"
+        ))
+        .unwrap()
+    }
+
+    /// A form with a Portrait 3 plugged in, which is the machine every
+    /// figure below was written against.
+    fn form() -> CutterForm {
+        CutterForm {
+            devices: vec![plugged("113a", "a")],
+            ..CutterForm::default()
+        }
+    }
+
+    /// A4 at 300 dpi with marks, one cut and one plot square well inside
+    /// them, and a Portrait 3 plugged in.
     fn opened() -> Editor {
         let mut ed = Editor::default();
         let mut doc = Document::new(2480, 3508).with_marks(true);
@@ -981,6 +1274,7 @@ mod tests {
             )
             .unwrap();
         ed.open_cutter();
+        ed.cutter.devices = vec![plugged("113a", "a")];
         ed
     }
 
@@ -1113,10 +1407,10 @@ mod tests {
     #[test]
     fn the_log_header_says_the_cutting_mat() {
         let ed = opened();
-        let mut form = CutterForm::default();
+        let mut form = form();
         let job = form.plan_job(&ed.layers, &ed.doc).unwrap();
         assert!(
-            send_header(&job).contains(", cutting mat on, "),
+            send_header(&job).contains(", cutting mat 8 by 12 inch, "),
             "{}",
             send_header(&job)
         );
@@ -1132,7 +1426,7 @@ mod tests {
     #[test]
     fn the_log_header_says_the_blade_depth() {
         let ed = opened();
-        let mut form = CutterForm::default();
+        let mut form = form();
         let job = form.plan_job(&ed.layers, &ed.doc).unwrap();
         assert!(
             send_header(&job).contains(", blade depth not set, "),
@@ -1156,7 +1450,7 @@ mod tests {
     #[test]
     fn the_log_header_counts_one_path_as_a_path() {
         let ed = opened();
-        let form = CutterForm::default();
+        let form = form();
         let job = form.plan_job(&ed.layers, &ed.doc).unwrap();
         assert_eq!(job.path_count(), 1);
         assert!(
@@ -1447,7 +1741,7 @@ mod tests {
                 Event::Line(reply.to_string()),
             ]
         };
-        let mut form = CutterForm::default();
+        let mut form = form();
         form.absorb(vec![Event::Line("> 3 FG\\x03".to_string())]);
         form.absorb(exchange("< 2 0\\x03"));
         assert_eq!(
@@ -1490,7 +1784,7 @@ mod tests {
     /// the marks. The middle of a long job is what is let go.
     #[test]
     fn the_head_of_the_log_is_never_lost() {
-        let mut form = CutterForm::default();
+        let mut form = form();
         form.absorb(
             (0..5000)
                 .map(|i| Event::Line(format!("line {i}")))
@@ -1612,7 +1906,7 @@ mod tests {
             settle: std::time::Duration::from_millis(1),
             drain: std::time::Duration::from_millis(1),
         };
-        let mut form = CutterForm::default();
+        let mut form = form();
         form.begin(
             Work::Check,
             Box::new(|_log| Ok(Box::new(Ready(Vec::new())) as Box<dyn Link + Send>)),
@@ -1652,5 +1946,143 @@ mod tests {
             form.log
         );
         assert!(!form.busy());
+    }
+
+    #[test]
+    fn the_card_names_the_machine_that_is_plugged_in() {
+        let mut ed = opened();
+        ed.cutter.devices = vec![plugged("113f", "a")];
+        let shot = Harness::new().settled(&mut ed);
+        assert!(shot.has("Silhouette Portrait 4"), "{:?}", shot.words());
+        assert!(
+            shot.has("Cuts up to 216 mm across. Mat: 8.5 by 12 inch."),
+            "{:?}",
+            shot.words()
+        );
+        assert!(shot.has(UNTRIED));
+        assert!(!shot.has(NO_CUTTER));
+        // And the job is the Portrait 4's: its own mat.
+        let job = ed.cutter.plan_job(&ed.layers, &ed.doc).unwrap();
+        assert!(job.setup_block().starts_with(b"TG11\x03"));
+        assert_eq!(job.machine().name, "Portrait 4");
+    }
+
+    #[test]
+    fn with_no_machine_the_card_says_so_and_nothing_can_be_sent() {
+        let mut h = Harness::new();
+        let mut ed = opened();
+        ed.cutter.devices.clear();
+        let shot = h.settled(&mut ed);
+        assert!(shot.has(NO_CUTTER), "{:?}", shot.words());
+        // The summary still counts the paths.
+        assert!(shot.has("1 path, 203 mm of cutting"), "{:?}", shot.words());
+        h.press(&mut ed, "Send");
+        assert_eq!(ed.cutter_request, None, "Send is live with no machine");
+        h.press(&mut ed, "Check connection");
+        assert_eq!(ed.cutter_request, None, "Check is live with no machine");
+    }
+
+    #[test]
+    fn a_silhouette_umber_does_not_know_is_named_and_not_driven() {
+        let mut h = Harness::new();
+        let mut ed = opened();
+        ed.cutter.devices = vec![plugged("9999", "a")];
+        let shot = h.settled(&mut ed);
+        assert!(
+            shot.has("Silhouette (model 0b4d:9999)"),
+            "{:?}",
+            shot.words()
+        );
+        assert_eq!(ed.cutter.machine(), None);
+        h.press(&mut ed, "Send");
+        assert_eq!(ed.cutter_request, None);
+    }
+
+    #[test]
+    fn the_rails_reach_as_far_as_the_machine_does() {
+        let mut h = Harness::new();
+        let mut ed = opened();
+        ed.cutter.cut.speed = 30;
+        ed.cutter.cut.pressure = 33;
+        h.settled(&mut ed);
+        assert_eq!(ed.cutter.cut.speed, 30, "a Portrait 3 takes 30");
+        // A Cameo 2 tops out at 10, and the figure is brought in to it.
+        ed.cutter.devices = vec![plugged("112b", "a")];
+        let shot = h.settled(&mut ed);
+        assert_eq!(ed.cutter.cut.speed, 10);
+        // It is not told about a mat and has no blade depth to set.
+        assert!(shot.has(NO_MAT_COMMAND), "{:?}", shot.words());
+        assert!(!shot.has("Set blade depth"), "{:?}", shot.words());
+    }
+
+    #[test]
+    fn the_alignment_reaches_the_job() {
+        let ed = opened();
+        let mut f = form();
+        let plain = f.plan_job(&ed.layers, &ed.doc).unwrap();
+        f.nudge = (-10, 20);
+        let moved = f.plan_job(&ed.layers, &ed.doc).unwrap();
+        assert_ne!(plain.path_blocks(), moved.path_blocks());
+        assert_eq!(plain.setup_block(), moved.setup_block());
+        assert!(
+            send_header(&moved).contains(", moved -1.0 mm right and 2.0 mm down, "),
+            "{}",
+            send_header(&moved)
+        );
+        // It is one figure for both roles.
+        f.role = PathRole::Plot;
+        assert_eq!(
+            f.plan_job(&ed.layers, &ed.doc).unwrap().settings().nudge,
+            (-10, 20)
+        );
+        // And the rails are on the dialog.
+        let mut ed = opened();
+        let shot = Harness::new().settled(&mut ed);
+        assert!(
+            shot.has("Move right") && shot.has("Move down"),
+            "{:?}",
+            shot.words()
+        );
+    }
+
+    #[test]
+    fn the_machines_are_looked_for_once_a_second_and_never_under_a_job() {
+        fn two() -> Vec<Device> {
+            vec![plugged("113f", "a"), plugged("1137", "b")]
+        }
+        let mut f = CutterForm {
+            scan: Some(two),
+            ..CutterForm::default()
+        };
+        assert_eq!(f.machine(), None);
+        assert_eq!(f.rescan(5.0), Some(SCAN_EVERY));
+        assert_eq!(f.machine().map(|m| m.name), Some("Portrait 4"));
+        // Not again until a second has gone.
+        f.devices.clear();
+        f.rescan(5.5);
+        assert!(f.devices.is_empty());
+        f.rescan(6.0);
+        assert_eq!(f.devices.len(), 2);
+        // A choice is kept, and is passed over while its machine is away.
+        f.chosen = Some(f.devices[1].path.clone());
+        assert_eq!(f.machine().map(|m| m.name), Some("Cameo 4"));
+        f.devices.truncate(1);
+        assert_eq!(f.machine().map(|m| m.name), Some("Portrait 4"));
+        // Under a job nothing is looked for.
+        f.devices.clear();
+        f.phase = CutterPhase::Checking;
+        assert_eq!(f.rescan(60.0), None);
+        assert!(f.devices.is_empty());
+        // And a form with no scanner, which is every test's, never looks.
+        let mut quiet = CutterForm::default();
+        assert_eq!(quiet.rescan(1.0), None);
+    }
+
+    #[test]
+    fn two_machines_give_a_picker() {
+        let mut ed = opened();
+        ed.cutter.devices = vec![plugged("113f", "a"), plugged("113f", "b")];
+        let shot = Harness::new().settled(&mut ed);
+        assert!(shot.has("Silhouette Portrait 4 (1)"), "{:?}", shot.words());
     }
 }

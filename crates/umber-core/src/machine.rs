@@ -393,10 +393,7 @@ impl Machine {
     /// Whether a vendor id is one a machine here answers to. Everything from
     /// such a vendor that is not in the table is a cutter Umber does not know.
     pub fn is_vendor(vendor: u16) -> bool {
-        match vendor {
-            VENDOR | VENDOR_ALPHA => true,
-            _ => false,
-        }
+        vendor == VENDOR || vendor == VENDOR_ALPHA
     }
 
     /// The mat a page of this size in millimetres goes on: the smallest that

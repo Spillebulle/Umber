@@ -28,21 +28,16 @@ use std::process::ExitCode;
 use umber_app::cutter::{self, LinkError, Logged, SendError, Status, Timing, UsbPrint, escaped};
 
 fn main() -> ExitCode {
-    let paths = UsbPrint::paths();
-    if paths.is_empty() {
-        println!("No Silhouette is visible to the USB printing driver.");
-    } else {
-        println!("Silhouette interfaces found:");
-        // Without the serial number, so the output can be pasted into a report.
-        for p in &paths {
-            match cutter::shown_path(p) {
-                Some(shown) => println!("  {shown}"),
-                None => println!("  a Silhouette (path not shown)"),
-            }
-        }
+    let devices = UsbPrint::detect();
+    // Without the serial number, so the output can be pasted into a report.
+    for line in cutter::found_lines(&devices) {
+        println!("{line}");
     }
 
-    let link = match UsbPrint::open() {
+    let Some(device) = cutter::pick(&devices, None) else {
+        return fail(LinkError::NotFound);
+    };
+    let link = match UsbPrint::open(&device.path) {
         Ok(link) => link,
         Err(e) => return fail(e),
     };

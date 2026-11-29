@@ -29,37 +29,107 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use umber_core::cutjob::{ETX, Job};
+use umber_core::machine::Machine;
 
-/// Silhouette's USB vendor id.
-pub const VENDOR: u16 = 0x0b4d;
-/// The Portrait 3's product id.
-pub const PORTRAIT_3: u16 = 0x113a;
-/// The Portrait 4's product id.
-pub const PORTRAIT_4: u16 = 0x113f;
-
-/// The machines Umber will open, by product id, with the name each goes by.
+/// What a Silhouette on USB turned out to be.
 ///
-/// A list and not "any Silhouette", because what is sent is the Portrait's
-/// conversation: a Cameo has two tool holders and a wider bed, and sending it
-/// this would be a guess with a blade in it. The Portrait 4 is here because
-/// the reference implementation files it with the Portrait 3 everywhere it
-/// branches on the model (one tool, the same command set). **The first
-/// release looked for the Portrait 3 alone**, and an artist's Portrait 4 was
-/// listed as found and then reported as not found, in two consecutive lines.
-///
-/// What the two differ in is not yet acted on: the Portrait 4 reaches 216 mm
-/// across where `MAX_CUT_WIDTH_MM` is the Portrait 3's 203, and its own mat
-/// is 8.5 by 12 inches, `TG11` in the reference, where a job sends `TG3`.
-/// Both are the conservative reading for the wider machine.
-pub const MODELS: [(u16, &str); 2] = [(PORTRAIT_3, "Portrait 3"), (PORTRAIT_4, "Portrait 4")];
+/// **A machine is known by its ids and by nothing else.** Asking the machine
+/// who it is needs a conversation, so the dialog could not name it until
+/// Check connection was pressed and a busy machine could not be named at
+/// all. The firmware reply is kept as a cross-check: [`firmware_disagrees`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Found {
+    /// A row of [`Machine::ALL`], which Umber has a conversation for.
+    Known(&'static Machine),
+    /// A Silhouette whose product id is in no row. It is named and sent
+    /// nothing: which commands it takes would be a guess with a blade in it.
+    Unknown { vendor: u16, product: u16 },
+}
 
-/// The name of the model a device interface path belongs to, where it is one
-/// of [`MODELS`].
-fn model_of(path: &str) -> Option<&'static str> {
-    MODELS
-        .iter()
-        .find(|(pid, _)| is_cutter(path, Some(*pid)))
-        .map(|(_, name)| *name)
+/// One Silhouette plugged in: where it is and what it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    pub path: String,
+    pub found: Found,
+}
+
+impl Device {
+    /// The machine, where Umber drives it.
+    pub fn machine(&self) -> Option<&'static Machine> {
+        match self.found {
+            Found::Known(m) => Some(m),
+            Found::Unknown { .. } => None,
+        }
+    }
+
+    /// What to call it: "Silhouette Portrait 4", or the ids of one Umber
+    /// has no name for.
+    pub fn name(&self) -> String {
+        match self.found {
+            Found::Known(m) => format!("Silhouette {}", m.name),
+            Found::Unknown { vendor, product } => {
+                format!("Silhouette (model {vendor:04x}:{product:04x})")
+            }
+        }
+    }
+}
+
+/// The vendor and product ids in a device interface path.
+///
+/// A path reads `\\?\usb#vid_0b4d&pid_113a#<instance>#{<interface>}`, so the
+/// ids are the `&`-separated tokens of the second `#` field and nowhere else:
+/// an instance string is the device's own and may hold anything.
+fn ids_of(path: &str) -> Option<(u16, u16)> {
+    let path = path.to_ascii_lowercase();
+    let ids = path.split('#').nth(1)?;
+    let id = |prefix: &str| {
+        ids.split('&')
+            .find_map(|t| t.strip_prefix(prefix))
+            .filter(|hex| hex.len() == 4)
+            .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+    };
+    Some((id("vid_")?, id("pid_")?))
+}
+
+/// The Silhouette a device interface path belongs to, or `None` where the
+/// path is some other maker's.
+pub fn device_of(path: &str) -> Option<Device> {
+    let (vendor, product) = ids_of(path)?;
+    if !Machine::is_vendor(vendor) {
+        return None;
+    }
+    let found = match Machine::find(vendor, product) {
+        Some(m) => Found::Known(m),
+        None => Found::Unknown { vendor, product },
+    };
+    Some(Device {
+        path: path.to_string(),
+        found,
+    })
+}
+
+/// The device a job goes to: the one chosen, where it is still plugged in
+/// and one Umber drives, and otherwise the first that Umber drives.
+pub fn pick<'a>(devices: &'a [Device], chosen: Option<&str>) -> Option<&'a Device> {
+    let drivable = |d: &&Device| d.machine().is_some();
+    chosen
+        .and_then(|path| devices.iter().filter(drivable).find(|d| d.path == path))
+        .or_else(|| devices.iter().find(drivable))
+}
+
+/// Whether the firmware's own name disagrees with the model the ids gave.
+///
+/// The firmware answers `Portrait 4 V1.05`. Where that does not start with
+/// the table's name the log says so, and nothing else changes: the ids are
+/// what the job was planned from, and a firmware string is free text.
+pub fn firmware_disagrees(machine: &Machine, firmware: &str) -> bool {
+    let squash = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect::<String>()
+    };
+    !squash(firmware).starts_with(&squash(machine.name))
 }
 
 /// Initialise: the machine forgets any half-received command.
@@ -391,6 +461,16 @@ fn conversation(
         wait_ready(link, timing, &mut stop, progress)?;
     }
 
+    // The older machines are told their cutting area here, once the marks
+    // have moved the origin, and not in the setup.
+    if let Some(area) = job.area_block() {
+        if stop.seen(progress) {
+            return go_home(link, job, timing, progress);
+        }
+        link.write(&area)?;
+        wait_ready(link, timing, &mut stop, progress)?;
+    }
+
     let of = blocks.len();
     for (block, bytes) in blocks.iter().enumerate() {
         if stop.seen(progress) {
@@ -670,23 +750,25 @@ pub enum Work {
 pub type Opener =
     Box<dyn FnOnce(&mut dyn FnMut(String)) -> Result<Box<dyn Link + Send>, LinkError> + Send>;
 
-/// What the real opener logs before it opens: every Silhouette interface it
-/// found, or that it found none.
-pub fn found_lines(paths: &[String]) -> Vec<String> {
-    if paths.is_empty() {
+/// What the real opener logs before it opens: every Silhouette it found,
+/// or that it found none.
+pub fn found_lines(devices: &[Device]) -> Vec<String> {
+    if devices.is_empty() {
         return vec!["No Silhouette cutter found on USB.".to_string()];
     }
-    paths
+    devices
         .iter()
-        .map(|p| {
+        .map(|d| {
             // Said by name where it is a model Umber opens, and said to be
             // one it does not where it is not, so the line that follows a
             // refusal is never the first the artist hears of it.
-            let what = match model_of(p) {
-                Some(name) => format!("a Silhouette {name}"),
-                None => "a Silhouette that Umber cannot drive yet".to_string(),
+            let what = match d.found {
+                Found::Known(m) => format!("a Silhouette {}", m.name),
+                Found::Unknown { vendor, product } => format!(
+                    "a Silhouette that Umber cannot drive yet (model {vendor:04x}:{product:04x})"
+                ),
             };
-            match shown_path(p) {
+            match shown_path(&d.path) {
                 Some(shown) => format!("Found {what} at {shown}"),
                 None => format!("Found {what} (path not shown)"),
             }
@@ -874,6 +956,14 @@ fn run(work: Work, open: Opener, timing: &Timing, stop: &AtomicBool, finish: &Fi
                     })
                 }
             };
+            if let Ok(firmware) = &out
+                && firmware_disagrees(job.machine(), firmware)
+            {
+                finish.send(Event::Line(format!(
+                    "The cutter calls itself \"{firmware}\" where its USB id says {}.",
+                    job.machine().name
+                )));
+            }
             finish.send(Event::Sent(match out {
                 Ok(_) => Ok("Sent.".to_string()),
                 Err(failure) => Err(failure.sentence()),
@@ -900,25 +990,6 @@ fn checked(firmware: &str, status: Result<Status, Vec<u8>>) -> String {
         ),
     };
     format!("{who} {how}")
-}
-
-/// Whether a device interface path names a Silhouette, and the product
-/// asked for where one is.
-///
-/// A path reads `\\?\usb#vid_0b4d&pid_113a#<instance>#{<interface>}`, so the
-/// ids are the `&`-separated tokens of the second `#` field and nowhere else:
-/// an instance string is the device's own and may hold anything.
-fn is_cutter(path: &str, product: Option<u16>) -> bool {
-    let path = path.to_ascii_lowercase();
-    let Some(ids) = path.split('#').nth(1) else {
-        return false;
-    };
-    let has = |token: String| ids.split('&').any(|t| t == token);
-    has(format!("vid_{VENDOR:04x}"))
-        && match product {
-            Some(pid) => has(format!("pid_{pid:04x}")),
-            None => true,
-        }
 }
 
 /// The first whole reply out of what has arrived, ETX included. What follows
@@ -1053,31 +1124,30 @@ pub struct UsbPrint {
 }
 
 impl UsbPrint {
-    /// Open the first machine that is plugged in and is one of [`MODELS`].
-    pub fn open() -> Result<UsbPrint, LinkError> {
+    /// Open the machine at `path`, one of [`UsbPrint::detect`]'s.
+    pub fn open(path: &str) -> Result<UsbPrint, LinkError> {
         #[cfg(windows)]
         {
-            let path = win::interface_paths()
-                .into_iter()
-                .find(|p| model_of(p).is_some())
-                .ok_or(LinkError::NotFound)?;
             Ok(UsbPrint {
-                reader: Reader::new(win::Port::open(&path)?),
+                reader: Reader::new(win::Port::open(path)?),
             })
         }
         #[cfg(not(windows))]
         {
+            let _ = path;
             Err(LinkError::Unsupported)
         }
     }
 
-    /// Every Silhouette interface path that is plugged in, whatever the model.
-    pub fn paths() -> Vec<String> {
+    /// Every Silhouette that is plugged in, whatever the model. Nothing is
+    /// opened and nothing is said to any of them, so this is cheap enough to
+    /// ask once a second while the dialog is up.
+    pub fn detect() -> Vec<Device> {
         #[cfg(windows)]
         {
             win::interface_paths()
-                .into_iter()
-                .filter(|p| is_cutter(p, None))
+                .iter()
+                .filter_map(|p| device_of(p))
                 .collect()
         }
         #[cfg(not(windows))]
@@ -1793,7 +1863,7 @@ mod tests {
             use_marks,
             ..JobSettings::new(PathRole::Cut)
         };
-        let job = cutjob::plan(&[&zigzag], &settings, &page).unwrap();
+        let job = cutjob::plan(&[&zigzag], &settings, &page, &Machine::PORTRAIT_3).unwrap();
         assert!(job.path_blocks().len() >= 3, "{}", job.path_blocks().len());
         job
     }
@@ -2686,25 +2756,71 @@ mod tests {
         let longer = format!("\\\\?\\usb#vid_0b4d1&pid_113a#x#{GUID}");
         let in_serial = format!("\\\\?\\usb#vid_04b8&pid_0005#vid_0b4d&pid_113a#{GUID}");
 
-        assert!(is_cutter(&portrait, Some(PORTRAIT_3)));
+        let name = |p: &str| device_of(p).map(|d| d.name());
         // The path an artist's Portrait 4 reported, which the first release
         // listed as found and then could not find.
         let four = format!("\\\\?\\usb#vid_0b4d&pid_113f#ABC#{GUID}");
-        assert_eq!(model_of(&four), Some("Portrait 4"));
-        assert_eq!(model_of(&portrait), Some("Portrait 3"));
-        assert_eq!(model_of(&shouting), Some("Portrait 3"));
-        assert_eq!(model_of(&other), None, "a Cameo 4 is not driven");
-        assert_eq!(model_of(&printer), None);
-        assert_eq!(model_of(&in_serial), None);
-        assert!(is_cutter(&portrait, None));
-        assert!(is_cutter(&shouting, Some(PORTRAIT_3)));
-        assert!(!is_cutter(&other, Some(PORTRAIT_3)));
-        assert!(is_cutter(&other, None));
-        assert!(!is_cutter(&printer, None));
-        assert!(!is_cutter(&printer, Some(PORTRAIT_3)));
-        assert!(!is_cutter(&longer, None));
-        assert!(!is_cutter(&in_serial, None));
-        assert!(!is_cutter("", None));
+        assert_eq!(name(&four).as_deref(), Some("Silhouette Portrait 4"));
+        assert_eq!(name(&portrait).as_deref(), Some("Silhouette Portrait 3"));
+        assert_eq!(name(&shouting).as_deref(), Some("Silhouette Portrait 3"));
+        assert_eq!(name(&other).as_deref(), Some("Silhouette Cameo 4"));
+        assert_eq!(name(&printer), None);
+        assert_eq!(name(&longer), None);
+        assert_eq!(name(&in_serial), None);
+        assert_eq!(name(""), None);
+        // The Alphas answer to a vendor id of their own.
+        let alpha = format!("\\\\?\\usb#vid_3844&pid_0001#x#{GUID}");
+        assert_eq!(name(&alpha).as_deref(), Some("Silhouette Cameo 5 Alpha"));
+        // A Silhouette in no row is named by its ids and is not a machine.
+        let new = format!("\\\\?\\usb#vid_0b4d&pid_9999#x#{GUID}");
+        let d = device_of(&new).unwrap();
+        assert_eq!(
+            d.found,
+            Found::Unknown {
+                vendor: 0x0b4d,
+                product: 0x9999
+            }
+        );
+        assert_eq!(d.machine(), None);
+        assert_eq!(d.name(), "Silhouette (model 0b4d:9999)");
+        // An id that is not four hex digits is no id.
+        assert_eq!(name(&format!("\\\\?\\usb#vid_0b4d&pid_113#x#{GUID}")), None);
+        assert_eq!(
+            name(&format!("\\\\?\\usb#vid_0b4d&pid_zzzz#x#{GUID}")),
+            None
+        );
+    }
+
+    #[test]
+    fn the_chosen_machine_is_used_while_it_is_there() {
+        const GUID: &str = "{28d78fad-5a12-11d1-ae5b-0000f803a8c2}";
+        let at = |pid: &str, serial: &str| {
+            device_of(&format!("\\\\?\\usb#vid_0b4d&pid_{pid}#{serial}#{GUID}")).unwrap()
+        };
+        let unknown = at("9999", "a");
+        let portrait = at("113f", "b");
+        let cameo = at("1137", "c");
+        let all = [unknown.clone(), portrait.clone(), cameo.clone()];
+        // Nothing chosen: the first Umber drives, never the unknown one.
+        assert_eq!(pick(&all, None), Some(&portrait));
+        assert_eq!(pick(&all, Some(&cameo.path)), Some(&cameo));
+        // One that has been unplugged, or that Umber does not drive, falls
+        // back to the first it does.
+        assert_eq!(pick(&all, Some("gone")), Some(&portrait));
+        assert_eq!(pick(&all, Some(&unknown.path)), Some(&portrait));
+        assert_eq!(pick(&[unknown], None), None);
+        assert_eq!(pick(&[], None), None);
+    }
+
+    #[test]
+    fn a_firmware_that_names_another_model_is_noticed() {
+        let p4 = Machine::find(0x0b4d, 0x113f).unwrap();
+        let p3 = Machine::find(0x0b4d, 0x113a).unwrap();
+        // What an artist's Portrait 4 answered.
+        assert!(!firmware_disagrees(p4, "Portrait 4 V1.05    "));
+        assert!(firmware_disagrees(p3, "Portrait 4 V1.05    "));
+        assert!(!firmware_disagrees(p3, "PORTRAIT3 V1.00"));
+        assert!(firmware_disagrees(p4, ""));
     }
 
     #[test]
@@ -3184,11 +3300,21 @@ mod tests {
             );
             let path = r"\\?\usb#vid_0b4d&pid_113a#ABC123#{28d78fad-5a12-11d1-ae5b-0000f803a8c2}";
             assert_eq!(
-                found_lines(&[path.to_string(), "b".to_string()]),
+                found_lines(&[
+                    device_of(path).unwrap(),
+                    Device {
+                        path: "b".to_string(),
+                        found: Found::Unknown {
+                            vendor: 0x0b4d,
+                            product: 0x9999
+                        }
+                    }
+                ]),
                 vec![
                     r"Found a Silhouette Portrait 3 at \\?\usb#vid_0b4d&pid_113a#<serial>#{28d78fad-5a12-11d1-ae5b-0000f803a8c2}"
                         .to_string(),
-                    "Found a Silhouette that Umber cannot drive yet (path not shown)".to_string()
+                    "Found a Silhouette that Umber cannot drive yet (model 0b4d:9999) (path not shown)"
+                        .to_string()
                 ]
             );
             // Whatever the opener logs reaches the log, ahead of any transfer.
