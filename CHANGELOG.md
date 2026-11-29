@@ -12,6 +12,45 @@ version here must match `workspace.package.version` in `Cargo.toml`; the test
 `the_changelog_describes_this_version` fails the build if it does not, so a
 release cannot be cut without notes.
 
+## 0.1.12
+
+Umber finds whichever Silhouette is plugged in, cuts can be moved to line up
+with the print, and the registration marks can be made shorter.
+
+### Added
+
+- **The cutter dialog finds the machine by itself.** It shows which Silhouette
+  is plugged in, how wide it cuts and which mat it takes, and it notices when
+  one is plugged in or taken out. With two machines there is a picker.
+- **Nineteen Silhouette machines are known**, from the Craft Robo and the
+  Silhouette SD to the Cameo 5 and the Portrait 4. Each gets its own cutting
+  width, its own mat and its own pressure and speed limits. Only the
+  Portrait 4 has been tried, and the dialog says so beside every machine.
+- **Move right and Move down.** Two rails in the cutter dialog shift every cut
+  by up to 10 mm. If a cut lands 1 mm too far right, set Move right to -1.0.
+  Umber remembers the figures, because they belong to the machine. A cut that
+  the move would push off the sheet is refused, not bent.
+- **Registration marks from 5 to 20 mm.** Switching the marks on opens a small
+  box with one rail for their length. Shorter marks leave more room for
+  artwork. Marks under 12 mm are printed with a thicker line. The length is
+  saved with the document.
+
+### Fixed
+
+- **The Portrait 4 is driven as a Portrait 4.** It was told it had the
+  Portrait 3's 8 by 12 inch mat and was held to 203 mm. It now gets its own
+  8.5 by 12 inch mat and its full 216 mm.
+
+### Not yet
+
+- A Portrait 4 cut too far to the right with 0.1.11. The mat was wrong and is
+  fixed, but nobody knows yet whether that was the cause. If it still cuts to
+  one side, Move right and Move down correct it.
+- A print that came out slightly larger or smaller than 100% is not corrected.
+  Its cuts drift further off across the sheet, and the rails cannot fix that.
+- Print the sheet again after changing the mark length.
+- Windows only, and Silhouette Studio has to be closed.
+
 ## 0.1.11
 
 The cutter dialog finds a Silhouette Portrait 4.
