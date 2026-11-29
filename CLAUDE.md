@@ -2515,7 +2515,10 @@ everything 0.1.12 changed.
     further right the further down it went. By the artist's eye, on an A4
     sheet with a 3.6 mm margin round each sticker, the left cut line just
     crossed into the drawing in the bottom row, 180 to 245 mm below the top
-    marks: about 1.5 to 1.7 mm per 100 mm, a little under a degree;
+    marks: about 1.5 to 1.7 mm per 100 mm, a little under a degree. The
+    sheet was on the cutting mat and both pinch rollers were on the mat, so
+    a bare sheet slipping under the rollers is ruled out; the mat itself
+    creeping, or the sheet laid crooked on the mat, is not;
   - why. A drift that grows down the sheet is not a sensor to blade offset
     (constant) and not a scaled print (which grows across the sheet). The
     candidates are under `JobSettings::lean` above. What would tell a turned
