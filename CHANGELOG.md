@@ -12,6 +12,26 @@ version here must match `workspace.package.version` in `Cargo.toml`; the test
 `the_changelog_describes_this_version` fails the build if it does not, so a
 release cannot be cut without notes.
 
+## 0.1.13
+
+Pop-ups stay inside the window, and Umber will not close in the middle of a cut.
+
+### Fixed
+
+- **The Send to cutter box fits on the screen.** It was one tall column and ran
+  off the bottom of a 1080p screen, taking its buttons with it. It is two
+  columns now, and a little over half as tall.
+- **No pop-up can be taller than the window.** Any box that does not fit now
+  scrolls inside the window. A box that fits is unchanged.
+- **Umber cannot be closed while a cut is running.** The machine goes on
+  cutting what it has been sent, so closing would have left it moving with no
+  way to stop it. Umber now says so and stays open until the job has ended.
+
+### Changed
+
+- **Pressure and Speed share a line in the cutter box**, and so do Move right
+  and Move down. The figures can still be typed.
+
 ## 0.1.12
 
 Umber finds whichever Silhouette is plugged in, cuts can be moved to line up
