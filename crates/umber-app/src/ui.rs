@@ -3521,8 +3521,8 @@ const fn navigate_hint(tool: Tool) -> (&'static str, &'static str, f32) {
         ),
         Tool::Pan => (
             "Drag on the canvas to move the picture.",
-            "Hold Space to do the same with any tool in hand.",
-            250.0,
+            "Hold Space to do it with any tool in hand, and Shift as well to turn it.",
+            345.0,
         ),
     }
 }
@@ -7355,6 +7355,94 @@ mod tests {
         println!("wrote {written} shots to {}", dir.display());
     }
 
+    /// Everything drawn over the canvas, over a page turned three ways, for
+    /// looking at: what an assertion about positions cannot see is whether the
+    /// marks still look like themselves on a slant. The page itself is a plain
+    /// fill, since the composite is `gpu_pipeline`'s to check.
+    ///
+    /// ```text
+    /// cargo test -p umber-app --lib turned_view_preview -- --ignored
+    /// ```
+    #[test]
+    #[ignore = "writes preview PNGs and wants a GPU; run deliberately"]
+    #[cfg(debug_assertions)]
+    fn turned_view_preview() {
+        use crate::docshot;
+        use crate::loupe;
+        let Some(mut stage) = docshot::Stage::new() else {
+            eprintln!("no GPU adapter: nothing to draw into. Skipped.");
+            return;
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/turned-view");
+        std::fs::create_dir_all(&dir).expect("create the preview directory");
+        let field = vec2(640.0, 480.0);
+        for degrees in [0.0, 30.0, 90.0] {
+            let mut ed = editor_for_marks(true);
+            ed.pixels_per_point = 2.0;
+            ed.camera.zoom = 0.7;
+            ed.camera.turn = umber_core::Turn::from_degrees(degrees);
+            let ring = [
+                glam::Vec2::new(200.0, 250.0),
+                glam::Vec2::new(520.0, 250.0),
+                glam::Vec2::new(520.0, 420.0),
+                glam::Vec2::new(200.0, 420.0),
+            ];
+            ed.selection = Some(std::sync::Arc::new(
+                umber_core::selection::Selection::from_rings(vec![ring.to_vec()], ed.doc.size)
+                    .expect("a selection"),
+            ));
+            ed.layers
+                .add_vector_layer(
+                    "Cut lines",
+                    one_path(
+                        umber_core::PathRole::Cut,
+                        glam::Vec2::new(150.0, 600.0),
+                        glam::Vec2::new(850.0, 600.0),
+                    ),
+                )
+                .expect("room for a layer");
+            ed.interaction = crate::editor::Interaction::Rotating;
+            let cells = loupe::CELLS;
+            let texels = (0..cells * cells)
+                .map(|i| {
+                    let (x, y) = (i % cells, i / cells);
+                    Some(if y == cells / 2 {
+                        [30, 30, 200]
+                    } else {
+                        [(x * 22) as u8, (y * 22) as u8, 90]
+                    })
+                })
+                .collect();
+            ed.loupe = Some(loupe::Loupe {
+                turn: ed.camera.turn,
+                at: glam::Vec2::new(900.0, 560.0),
+                taken: Some(umber_core::Color::from_srgb_u8(30, 30, 200, 255)),
+                patch: loupe::Patch::new(cells, texels),
+            });
+            let palette = Palette::of(ThemeKind::Graphite);
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, field);
+            let page = crate::vectorview::corners(glam::Vec2::ZERO, ed.doc.size_vec2()).map(
+                crate::vectorview::screen_mapping(&ed.camera, rect, ed.pixels_per_point),
+            );
+            let image = stage.shoot(field, 2.0, &palette, palette.backdrop, |ui| {
+                ui.painter().add(super::upright_or_quad(
+                    page,
+                    egui::Color32::WHITE,
+                    egui::Stroke::NONE,
+                    egui::StrokeKind::Middle,
+                ));
+                super::sheet_marks(ui.painter(), &palette, &ed, rect);
+                super::vector_paths(ui.painter(), &palette, &mut ed, rect);
+                super::selection_outline(ui, &palette, &mut ed, rect);
+                super::selection_buttons(ui, &palette, &mut ed, rect, &mut UiActions::default());
+                super::canvas_scrollbars(ui, &palette, &mut ed, rect);
+                super::loupe_overlay(ui, &palette, &ed);
+                super::turn_readout(ui.painter(), &palette, &ed, rect);
+            });
+            docshot::write_png(&dir.join(format!("{degrees}.png")), &image).expect("write the png");
+        }
+    }
+
     // -----------------------------------------------------------------------
     // The eyedropper's loupe
     // -----------------------------------------------------------------------
@@ -9598,10 +9686,14 @@ mod tests {
         assert_eq!(frame(&mut ed), 2, "a moved hover kept the old mesh");
         ed.camera.center.x += 5.0;
         assert_eq!(frame(&mut ed), 3, "a camera move kept the old mesh");
+        ed.turn_by(10.0);
+        assert_eq!(frame(&mut ed), 4, "a turn kept the old mesh");
+        ed.reset_turn();
+        frame(&mut ed);
         ed.path_press(glam::Vec2::new(200.0, 60.0), false);
         ed.path_release(glam::Vec2::new(200.0, 60.0));
-        assert_eq!(frame(&mut ed), 4, "a new node kept the old mesh");
-        assert_eq!(frame(&mut ed), 4);
+        assert_eq!(frame(&mut ed), 6, "a new node kept the old mesh");
+        assert_eq!(frame(&mut ed), 6);
     }
 
     /// **A frame where nothing changed does no work that scales with the

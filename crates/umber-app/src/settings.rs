@@ -3449,8 +3449,8 @@ fn shortcuts_pane(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
             ui,
             p,
             &if clashes == 0 {
-                "Space and Escape cannot be bound: Space pans while you draw, and \
-                 Escape is what cancels a rebind."
+                "Space and Escape cannot be bound. Space pans while you draw, and \
+                 turns the view with Shift. Escape is what cancels a rebind."
                     .to_string()
             } else if clashes == 1 {
                 "One key does two things. The command listed first wins.".to_string()

@@ -3047,8 +3047,9 @@ impl Editor {
     /// slides from under the fingers.
     pub fn pinched(&mut self) {
         // In the order of their ids, which is arbitrary and *the same* every
-        // time. A map hands its entries over in no order at all, and two
-        // fingers swapped over is half a turn.
+        // time. A map promises no order, and two fingers swapped over in the
+        // middle of a gesture is half a turn. It happens to keep one while
+        // nothing is added to it, so no test fails without this line.
         let mut down: Vec<(u64, Vec2)> = self.touches.iter().map(|(id, at)| (*id, *at)).collect();
         down.sort_unstable_by_key(|(id, _)| *id);
         let &[(_, a), (_, b)] = down.as_slice() else {
@@ -6916,12 +6917,11 @@ mod tests {
     }
 
     /// **Two fingers pan, zoom and turn together, and what was between them
-    /// stays there.** Forty rounds, because the failure this is for is a map
-    /// handing the pair over the other way round between two events: half a
-    /// turn in one step, and a coin toss on any one round.
+    /// stays there.** With the newer finger's id the lower and then the higher,
+    /// since either may be the one that comes first.
     #[test]
     fn two_fingers_carry_the_canvas_with_them() {
-        for round in 0..40u64 {
+        for ids in [(7, 2), (2, 7)] {
             let mut ed = windowed();
             let pivot = ed.canvas_pivot;
             let before = ed.camera;
@@ -6930,11 +6930,7 @@ mod tests {
             // Out to half as far again, round by thirty degrees, and moved.
             let mid = Vec2::new(340.0, 280.0);
             let arm = Vec2::from_angle(30f32.to_radians()) * 150.0;
-            two_fingers(
-                &mut ed,
-                (round * 7 + 3, round * 13 + 1),
-                [(a, b), (mid - arm, mid + arm)],
-            );
+            two_fingers(&mut ed, ids, [(a, b), (mid - arm, mid + arm)]);
             let turned = ed.camera.turn.degrees();
             let want = 30.0 - umber_core::viewturn::DEAD_ANGLE;
             assert!(turned > want - 0.1 && turned < want + 5.1, "{turned}");
