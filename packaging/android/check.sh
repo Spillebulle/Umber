@@ -28,8 +28,8 @@ gradle=packaging/android/app/build.gradle
 pair() { # name, java declaration, jni signature
     grep -qF "public $2" "$activity" || fail "UmberActivity has no '$2'"
     case "$1" in
-        # These three go through `ask`, which states one signature for all.
-        deliver|openUrl|installApk) near=$(grep -F -A 8 'let answer = string_call(what' "$rust") ;;
+        # These four go through `ask`, which states one signature for all.
+        deliver|openUrl|copyText|installApk) near=$(grep -F -A 8 'let answer = string_call(what' "$rust") ;;
         *) near=$(grep -F -A 2 "jni_str!(\"$1\")" "$rust") ;;
     esac
     grep -qF "jni_str!(\"$1\")" "$rust" || fail "android.rs never calls $1"
@@ -42,11 +42,12 @@ pair createFile 'void createFile(String name, String mime, String extensions)' "
 pair takeResult 'String takeResult()' "()$S"
 pair deliver    'String deliver(String path)' "($S)$S"
 pair openUrl    'String openUrl(String url)' "($S)$S"
+pair copyText   'String copyText(String text)' "($S)$S"
 pair installApk 'String installApk(String path)' "($S)$S"
 
-# And no seventh: a call added on the Rust side has to be added above.
+# And no eighth: a call added on the Rust side has to be added above.
 called=$(grep -o 'jni_str!("[A-Za-z]*")' "$rust" | sort -u | wc -l | tr -d ' ')
-[ "$called" = 6 ] || fail "android.rs calls $called methods and this checks 6"
+[ "$called" = 7 ] || fail "android.rs calls $called methods and this checks 7"
 
 # The library Android loads is the crate's own name.
 grep -q 'android:value="umber_app"' "$manifest" || fail "the manifest loads another library"

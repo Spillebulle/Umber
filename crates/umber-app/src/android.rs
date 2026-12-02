@@ -233,6 +233,14 @@ pub fn open_url(url: &str) -> Result<(), String> {
     ask("opening a link", jni_str!("openUrl"), url)
 }
 
+/// Put words on the system's clipboard.
+///
+/// egui's own copy has no clipboard to reach here and keeps them in this
+/// process, where no other application can paste them from.
+pub fn copy_text(text: &str) -> Result<(), String> {
+    ask("copying text", jni_str!("copyText"), text)
+}
+
 /// Hand a downloaded package to Android's own installer, which asks the artist.
 pub fn install_apk(path: &Path) -> Result<(), String> {
     ask(
