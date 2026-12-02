@@ -12,6 +12,8 @@ use umber_core::{
 };
 use wgpu::util::DeviceExt;
 
+use crate::picture::{self, Marks};
+
 /// Layer storage format.
 ///
 /// `Srgb`, despite the engine working in linear throughout, because eight bits
@@ -1895,7 +1897,7 @@ impl Thumbnail {
 }
 
 /// One layer's contribution to the composite, in stack order.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LayerDraw {
     /// Texture-array slice holding the pixels.
     pub slot: u32,
@@ -2004,7 +2006,7 @@ pub fn effect_marks_nothing(effect: &Effect) -> bool {
 /// Preview and commit must be handed the *same* style — they implement the same
 /// blending maths, and any disagreement shows up as the stroke jumping at
 /// pointer-up. Passing them together makes that hard to get wrong.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StrokeStyle {
     pub color: Color,
     /// Applied once, on commit — never folded into per-dab coverage.
@@ -2193,28 +2195,142 @@ pub struct ProbeParams<'a> {
 /// Anything but [`Screen::Shipped`] exists to be measured against it, for the
 /// length of a run in Settings, Performance. It is read once a frame and never
 /// in a shader, and an export, a pick and a probe do not read it at all.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Screen {
+    /// From the kept picture: see [`CanvasRenderer::prepare_screen`].
     #[default]
     Shipped,
     /// Nothing: the pass clears the window and ends.
     Flat,
-    /// [`CanvasRenderer::unchecked_composite`].
-    Unchecked(wgpu::RenderPipeline),
+    /// From the layers, every one of them at every pixel. What a document too
+    /// large to keep a picture of is always drawn with.
+    Direct,
+    /// From a picture drawn again in full for every frame.
+    Redrawn,
 }
 
 /// How many composites one submission can hold: see
-/// [`CanvasRenderer::write_view`]. A frame has at most three, the window's, the
-/// smudge probe's and the autosave preview's.
+/// [`CanvasRenderer::write_view`]. A frame has at most four, the window's, the
+/// smudge probe's, the autosave preview's and the kept picture's.
 const VIEW_BLOCKS: u32 = 8;
 
 /// The window's composite, worked out and not yet drawn. See
 /// [`CanvasRenderer::prepare_screen`].
 pub struct ScreenDraw {
-    block: u32,
-    layers: Vec<LayerDraw>,
-    /// `None` where no part of the page is in view.
-    area: Option<PixelRect>,
+    /// Where the page is in the window, and how to draw it. `None` where no part
+    /// of the page is in view, or it is being left out.
+    page: Option<(PixelRect, PageDraw)>,
+}
+
+enum PageDraw {
+    /// Out of the layers, with this block of uniforms.
+    Layers(u32),
+    Picture,
+}
+
+/// Mirrors `Window` in `picture.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct WindowUniforms {
+    scale: [f32; 2],
+    offset: [f32; 2],
+    doc_size: [f32; 2],
+    skew: [f32; 2],
+    backdrop: [f32; 4],
+    step: [f32; 2],
+    level: f32,
+    checker: f32,
+}
+
+/// The checkerboard's square, in screen pixels.
+const CHECKER: f32 = 8.0;
+
+/// What a stroke in the scratch is drawn as, or `None` where the scratch is
+/// empty and it does not matter.
+type WetLook = Option<(u32, StrokeStyle)>;
+
+/// The flattened document the window is drawn from, with a smaller copy for each
+/// halving. [`Marks`] says which of it is out of date.
+///
+/// [`LAYER_FORMAT`], so reading it is linear and filtering it is right, and an
+/// opaque pixel comes back as the byte the layers would have put on the screen.
+struct Picture {
+    levels: Vec<wgpu::TextureView>,
+    /// Making each smaller copy: the binding that reads the one before it.
+    halve: Vec<wgpu::BindGroup>,
+    window: wgpu::BindGroup,
+    uniforms: wgpu::Buffer,
+}
+
+impl Picture {
+    /// `None` where the device has no room for one. The document is then drawn
+    /// from its layers, which is slower and is the same picture.
+    fn new(device: &wgpu::Device, shared: &Shared, size: UVec2) -> Option<Self> {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let count = picture::levels(size);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("umber-picture"),
+            size: wgpu::Extent3d {
+                width: size.x,
+                height: size.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: LAYER_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        // No view before this: a view of a texture that was refused is a
+        // different error, and a fatal one. See `try_reserve`.
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            log::warn!("no room to keep a picture of {size}, drawing from the layers: {e}");
+            return None;
+        }
+        let levels: Vec<_> = (0..count)
+            .map(|level| {
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("umber-picture-level"),
+                    base_mip_level: level,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("window-uniforms"),
+            size: std::mem::size_of::<WindowUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = |view: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("picture-bg"),
+                layout: &shared.picture_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&shared.picture_sampler),
+                    },
+                ],
+            })
+        };
+        Some(Self {
+            halve: levels[..levels.len() - 1].iter().map(bind).collect(),
+            window: bind(&texture.create_view(&wgpu::TextureViewDescriptor::default())),
+            levels,
+            uniforms,
+        })
+    }
 }
 
 /// The pixels of the window the page can be seen in: the box round it, turned
@@ -2248,11 +2364,53 @@ fn page_on_screen(
     let window = window.as_vec2();
     let lo = (lo.floor() - 1.0).clamp(Vec2::ZERO, window);
     let hi = (hi.ceil() + 1.0).clamp(Vec2::ZERO, window);
-    lo.cmplt(hi).all().then(|| PixelRect {
+    lo.cmplt(hi).all().then_some(PixelRect {
         x: lo.x as u32,
         y: lo.y as u32,
         width: (hi.x - lo.x) as u32,
         height: (hi.y - lo.y) as u32,
+    })
+}
+
+/// Where one screen pixel across and one down go in the document, and the point
+/// of it the window's corner shows.
+///
+/// The view is only ever turned and scaled, so the first says everything and the
+/// second is written out to be read. The offset solves
+/// `doc = screen.x * across + screen.y * down + offset` for the pivot mapping to
+/// the camera centre. Must stay in step with `Camera::screen_to_doc`, which the
+/// input path uses: if they disagree, strokes land off the cursor.
+fn screen_map(camera: &Camera, pivot: Vec2) -> (Vec2, Vec2, Vec2) {
+    let scale = 1.0 / camera.zoom;
+    let turn = camera.turn;
+    (
+        turn.unrotate(Vec2::new(scale, 0.0)),
+        turn.unrotate(Vec2::new(0.0, scale)),
+        camera.center - turn.unrotate(pivot * scale),
+    )
+}
+
+/// A pass that adds to one size of the kept picture.
+fn picture_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    label: &str,
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
     })
 }
 
@@ -3517,6 +3675,15 @@ struct Shared {
     /// pipeline cannot be reused.
     composite_offscreen_pipeline: wgpu::RenderPipeline,
     composite_layout: wgpu::BindGroupLayout,
+    /// The composite as it draws the kept picture: for any stack, and for one of
+    /// nothing but Normal layers without masks. See the overrides in
+    /// `composite.wgsl`.
+    picture_stack_pipelines: [wgpu::RenderPipeline; 2],
+    /// `picture.wgsl`: the window from the picture, and each smaller copy.
+    picture_window_pipeline: wgpu::RenderPipeline,
+    picture_halve_pipeline: wgpu::RenderPipeline,
+    picture_layout: wgpu::BindGroupLayout,
+    picture_sampler: wgpu::Sampler,
 
     commit_layout: wgpu::BindGroupLayout,
     commit_pipeline: wgpu::RenderPipeline,
@@ -3601,6 +3768,16 @@ pub struct CanvasRenderer {
     background: [f32; 4],
     /// See [`Screen`].
     screen: Screen,
+    /// What the window is drawn from. Made by the first frame that wants it and
+    /// given back by [`Self::release_picture`].
+    picture: Option<Picture>,
+    /// The device had no room for one. Not asked again for this canvas.
+    picture_refused: bool,
+    marks: Marks,
+    /// The stack, the background and the stroke the picture was last drawn with.
+    drawn_layers: Vec<LayerDraw>,
+    drawn_background: [f32; 4],
+    drawn_wet: WetLook,
     shared: Shared,
 
     layers: LayerStore,
@@ -3931,11 +4108,71 @@ impl Shared {
         // is shared; what cannot be shared is the format a pipeline is compiled
         // against, and the window's is whatever the swapchain hands us.
         let make_composite = |label: &str, format: wgpu::TextureFormat| {
-            composite_pipeline(device, &composite_pl, &composite_shader, label, format)
+            fullscreen_pipeline(
+                device,
+                &composite_pl,
+                &composite_shader,
+                label,
+                "fs",
+                format,
+                &[],
+            )
         };
         let composite_pipeline = make_composite("composite-pipeline", surface_format);
         let composite_offscreen_pipeline =
             make_composite("composite-offscreen-pipeline", OFFSCREEN_FORMAT);
+        let picture_stack_pipelines = [0.0, 1.0].map(|plain| {
+            fullscreen_pipeline(
+                device,
+                &composite_pl,
+                &composite_shader,
+                "picture-stack-pipeline",
+                "fs_picture",
+                LAYER_FORMAT,
+                &[("AT_TEXELS", 1.0), ("PLAIN", plain)],
+            )
+        });
+
+        // ---- the window, from the picture -----------------------------------
+        let picture_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("picture"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/picture.wgsl").into()),
+        });
+        let picture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("picture-bgl"),
+            entries: &[uniform_entry(0), texture_entry(1), sampler_entry(2)],
+        });
+        let picture_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("picture-pl"),
+            bind_group_layouts: &[Some(&picture_layout)],
+            immediate_size: 0,
+        });
+        let picture_window_pipeline = fullscreen_pipeline(
+            device,
+            &picture_pl,
+            &picture_shader,
+            "picture-window-pipeline",
+            "fs",
+            surface_format,
+            &[],
+        );
+        let picture_halve_pipeline = fullscreen_pipeline(
+            device,
+            &picture_pl,
+            &picture_shader,
+            "picture-halve-pipeline",
+            "fs_smaller",
+            LAYER_FORMAT,
+            &[],
+        );
+        // The one sampler here that reads between two copies of a texture.
+        let picture_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("umber-picture-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
 
         // ---- commit pass ----------------------------------------------------
         //
@@ -4402,6 +4639,11 @@ impl Shared {
             dab_layout,
             composite_pipeline,
             composite_offscreen_pipeline,
+            picture_stack_pipelines,
+            picture_window_pipeline,
+            picture_halve_pipeline,
+            picture_layout,
+            picture_sampler,
             composite_layout,
             commit_layout,
             commit_pipeline,
@@ -4686,6 +4928,12 @@ impl CanvasRenderer {
             // canvas looked like before documents had a background at all.
             background: Background::Transparent.premultiplied(),
             screen: Screen::Shipped,
+            picture: None,
+            picture_refused: false,
+            marks: Marks::new(doc_size),
+            drawn_layers: Vec::new(),
+            drawn_background: [0.0; 4],
+            drawn_wet: None,
             shared,
             layers,
             stroke,
@@ -4805,8 +5053,7 @@ impl CanvasRenderer {
         use std::collections::HashMap;
         let mut owner: HashMap<u32, String> = HashMap::new();
         // A cell past the page's own tiles is one the composite would read off
-        // the end of the texture. `unchecked_composite` leans on there being
-        // none.
+        // the end of the texture.
         let inside = |entry: Entry| {
             let (x, y) = entry.cell();
             entry.page() < self.layers.pages
@@ -5364,6 +5611,9 @@ impl CanvasRenderer {
         }
         self.layers.release(slot);
         self.layers.upload_slot(queue, slot);
+        // A slot is handed on, so the next thing drawn out of it may be another
+        // picture under the same number.
+        self.marks.spoil();
     }
 
     /// Copy the old array into `grown`, clear what is new, and swap it in.
@@ -5776,6 +6026,9 @@ impl CanvasRenderer {
         // like any freshly allocated target.
         self.stroke = make_stroke_texture(device, new_size);
         self.scratch_wet = false;
+        self.picture = None;
+        self.picture_refused = false;
+        self.marks = Marks::new(new_size);
         self.stroke_view = self
             .stroke
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -6172,6 +6425,11 @@ impl CanvasRenderer {
             return;
         }
         let dabs = &dabs[..dabs.len().min(room)];
+        for dab in dabs {
+            // The quad turned any way at all, and a pixel for its soft edge.
+            let half = dab.radius * std::f32::consts::SQRT_2 + 1.0;
+            self.marks.dab(Vec2::from(dab.pos), half);
+        }
 
         let offset = self.dabs_this_frame as u64 * DAB_STRIDE;
         queue.write_buffer(&self.dab_instances, offset, bytemuck::cast_slice(dabs));
@@ -6227,96 +6485,6 @@ impl CanvasRenderer {
         self.screen = screen;
     }
 
-    /// The window's composite built without wgpu's own checks, for measuring
-    /// what they cost. `None` where this renderer's storage does not stand up to
-    /// [`Self::atlas_invariant`], which the argument below rests on.
-    ///
-    /// naga writes a bounds test round every `textureLoad` and every array
-    /// index, and a counter round every loop, unless the driver says it makes
-    /// the loads safe itself. A Mali driver that does not say so pays for them
-    /// sixteen times a pixel.
-    ///
-    /// # Why leaving them out is sound
-    ///
-    /// Without them an index out of bounds is undefined behaviour, so each one
-    /// in the text of [`BLEND_PRELUDE_COMPOSITE`] has been looked at.
-    /// `the_composites_indices_are_the_audited_ones` fails when one is added or
-    /// changed, and then this has to be argued again.
-    ///
-    /// * **The page table**, `textureLoad(table, t, slot, 0)`, twice. `t` is a
-    ///   texel over [`TILE`], and every texel that reaches it has been clamped
-    ///   to `0..=doc_size - 1` in `tile_bilinear`. The table is the canvas in
-    ///   whole tiles, rounded up, so `t` is inside it. Its layers are
-    ///   [`MAX_SLOTS`] from the moment the store exists, and `composite_over`
-    ///   uses this pipeline only where every slot is under that.
-    /// * **The atlas**, `textureLoad(atlas, ..)`, twice. Only for an entry that
-    ///   is not `TILE_UNBACKED`, and the table holds nothing but that and the
-    ///   cells of pages that exist: the table is written whole when it is made,
-    ///   and [`Self::atlas_invariant`] is asked here about every entry in it.
-    ///   The offset inside the cell is `p - t * TILE` for that `p`, which is
-    ///   `0..TILE`.
-    /// * **The uniform arrays**, `v.layers[i]` and `v.extra[i]`. `i` runs to
-    ///   `layer_count`, which `composite_over` caps at [`MAX_DRAWS`], the length
-    ///   of both.
-    /// * **`pos[vi]`** has three entries and the draw has three vertices.
-    /// * **The loops** end at `layer_count` and at a count of taps that is
-    ///   clamped to four, so none needs a counter to stop it.
-    /// * **A float that is not a number** would be an undefined index. Nothing
-    ///   here can make one: the zoom and the document's size are positive, a
-    ///   turn is always a finite one, and naga clamps the conversion whatever
-    ///   the checks are set to.
-    ///
-    /// CLAUDE.md records a table load out of bounds answering zero, which is a
-    /// legal entry. That was the *mutated* shader, with the clamp above deleted
-    /// to see whether a guard would notice. The one that ships reads none.
-    pub fn unchecked_composite(
-        &self,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-    ) -> Option<wgpu::RenderPipeline> {
-        if let Err(e) = self.atlas_invariant() {
-            log::error!("the atlas is not what it should be, so nothing unchecked reads it: {e}");
-            return None;
-        }
-        // Caught rather than left to the handler nobody asked, which ends the
-        // application: a driver may take the shader it ships with and refuse
-        // this one, and what that costs is a row of a table.
-        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        // SAFETY: argued above, index by index.
-        let shader = unsafe {
-            device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some("composite-unchecked"),
-                    source: wgpu::ShaderSource::Wgsl(BLEND_PRELUDE_COMPOSITE.into()),
-                },
-                wgpu::ShaderRuntimeChecks::unchecked(),
-            )
-        };
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("composite-unchecked-pl"),
-            bind_group_layouts: &[Some(&self.shared.composite_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = composite_pipeline(
-            device,
-            &layout,
-            &shader,
-            "composite-unchecked-pipeline",
-            format,
-        );
-        let refused = [validation, internal]
-            .map(|scope| pollster::block_on(scope.pop()))
-            .into_iter()
-            .flatten()
-            .next();
-        if let Some(e) = refused {
-            log::warn!("no composite without checks on this driver: {e}");
-            return None;
-        }
-        Some(pipeline)
-    }
-
     /// Draw the whole layer stack plus the in-progress stroke to `target`.
     pub fn composite(
         &self,
@@ -6366,12 +6534,12 @@ impl CanvasRenderer {
             pass.set_pipeline(&self.shared.composite_offscreen_pipeline);
             self.draw_view(&mut pass, block);
         } else {
-            self.draw_window(&mut pass, block, params.layers);
+            self.draw_window(&mut pass, block);
         }
     }
 
-    /// Work out what the window's composite needs, for [`Self::draw_screen`] to
-    /// draw inside a pass that is the caller's.
+    /// Get the window's canvas ready, for [`Self::draw_screen`] to draw inside a
+    /// pass that is the caller's.
     ///
     /// The window is one render pass and not two. A phone or a tablet draws in
     /// tiles, and a pass that carries on from another has to bring the whole
@@ -6381,24 +6549,202 @@ impl CanvasRenderer {
     /// pixels, and `window` is how large it is. Nothing is drawn outside the one
     /// or off the page: the caller clears the pass to `params.backdrop`, which
     /// is what the composite would have put there.
+    ///
+    /// # The kept picture
+    ///
+    /// The window reads a flattened copy of the document, and the layers are
+    /// walked only for the cells of it in view that have changed. [`Marks`] says
+    /// which those are, and every method here that writes a slice or the scratch
+    /// tells it. What is compared rather than told is what the caller hands in:
+    /// the stack, the background and how the stroke looks.
+    ///
+    /// An export, a pick, a probe and the autosave's preview do not read it.
+    /// They are the document and this is a view of it.
+    ///
+    /// **Two cases draw from the layers instead.** A document of more than
+    /// [`picture::MAX_PIXELS`], or one the device has no room for. And one whose
+    /// every pixel changes on every frame, as it does while a layer's opacity is
+    /// dragged, where the page in view is far larger than the window showing it:
+    /// the picture is then left until the changing stops.
     pub fn prepare_screen(
-        &self,
+        &mut self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         params: &CompositeParams<'_>,
         canvas: (Vec2, Vec2),
         window: UVec2,
     ) -> ScreenDraw {
-        ScreenDraw {
-            block: self.write_view(queue, params, self.background),
-            layers: params.layers.to_vec(),
-            area: page_on_screen(
-                params.camera,
-                params.pivot,
-                self.doc_size.as_vec2(),
-                canvas,
-                window,
-            ),
+        self.compare(params);
+        if self.screen == Screen::Redrawn {
+            self.marks.spoil();
         }
+        let run = self.marks.frame();
+        let page = self.doc_size.as_vec2();
+        let area = page_on_screen(params.camera, params.pivot, page, canvas, window);
+        let Some(area) = area.filter(|_| self.screen != Screen::Flat) else {
+            return ScreenDraw { page: None };
+        };
+        let seen = self.page_in_view(params, area);
+        let churning =
+            run > 1 && self.screen == Screen::Shipped && self.marks.pending(seen) > 4 * area.area();
+        let draw = if self.screen != Screen::Direct
+            && !churning
+            && self.refresh_picture(device, queue, encoder, params, seen)
+        {
+            PageDraw::Picture
+        } else {
+            PageDraw::Layers(self.write_view(queue, params, self.background))
+        };
+        ScreenDraw {
+            page: Some((area, draw)),
+        }
+    }
+
+    /// Mark what has changed about the things a caller hands in on every frame.
+    fn compare(&mut self, params: &CompositeParams<'_>) {
+        let count = params.layers.len().min(MAX_DRAWS);
+        if self.drawn_layers != params.layers[..count] || self.drawn_background != self.background {
+            self.drawn_layers.clear();
+            self.drawn_layers.extend_from_slice(&params.layers[..count]);
+            self.drawn_background = self.background;
+            self.marks.spoil();
+        }
+        let wet = self
+            .scratch_wet
+            .then_some((params.active_index, params.stroke));
+        if wet.is_some() && self.drawn_wet != wet {
+            self.marks.restyle();
+        }
+        self.drawn_wet = wet;
+    }
+
+    /// The part of the page the window's `area` shows, and enough round it for
+    /// the filter to reach into.
+    fn page_in_view(&self, params: &CompositeParams<'_>, area: PixelRect) -> PixelRect {
+        let lo = Vec2::new(area.x as f32, area.y as f32);
+        let hi = lo + Vec2::new(area.width as f32, area.height as f32);
+        let corners = [lo, Vec2::new(hi.x, lo.y), Vec2::new(lo.x, hi.y), hi]
+            .map(|p| params.camera.screen_to_doc(p, params.pivot));
+        let least = corners[1..].iter().fold(corners[0], |a, b| a.min(*b));
+        let most = corners[1..].iter().fold(corners[0], |a, b| a.max(*b));
+        let round = 3.0 / params.camera.zoom + 4.0;
+        let page = self.doc_size.as_vec2();
+        let least = (least - round).floor().clamp(Vec2::ZERO, page);
+        let most = (most + round).ceil().clamp(Vec2::ZERO, page);
+        PixelRect {
+            x: least.x as u32,
+            y: least.y as u32,
+            width: (most.x - least.x) as u32,
+            height: (most.y - least.y) as u32,
+        }
+    }
+
+    /// Bring the picture up to date over `seen` and say how the window looks at
+    /// it. False where there is no picture.
+    fn refresh_picture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        params: &CompositeParams<'_>,
+        seen: PixelRect,
+    ) -> bool {
+        let size = self.doc_size;
+        if self.picture.is_none() {
+            if self.picture_refused || u64::from(size.x) * u64::from(size.y) > picture::MAX_PIXELS {
+                return false;
+            }
+            self.picture = Picture::new(device, &self.shared, size);
+            self.picture_refused = self.picture.is_none();
+            self.marks.renew();
+        }
+        let Some(kept) = &self.picture else {
+            return false;
+        };
+
+        let stale = self.marks.take(seen);
+        if !stale.is_empty() {
+            let middle = size.as_vec2() * 0.5;
+            // The document at its own size, so a pixel of the target is a pixel
+            // of it.
+            let block = self.write_view(
+                queue,
+                &CompositeParams {
+                    camera: &Camera {
+                        center: middle,
+                        zoom: 1.0,
+                        turn: umber_core::Turn::NONE,
+                    },
+                    pivot: middle,
+                    layers: params.layers,
+                    active_index: params.active_index,
+                    stroke: params.stroke,
+                    backdrop: params.backdrop,
+                    export: false,
+                    minify: false,
+                },
+                self.background,
+            );
+            let normal = BlendMode::Normal.index();
+            let stroke = &params.stroke;
+            let plain = self
+                .drawn_layers
+                .iter()
+                .all(|l| l.blend == normal && l.mask.is_none())
+                && (!self.scratch_wet
+                    || (stroke.blend == BlendMode::Normal
+                        && !stroke.per_dab_color
+                        && !stroke.on_mask));
+            let mut pass = picture_pass(encoder, &kept.levels[0], "picture-stack");
+            pass.set_pipeline(&self.shared.picture_stack_pipelines[usize::from(plain)]);
+            for piece in stale {
+                pass.set_scissor_rect(piece.x, piece.y, piece.width, piece.height);
+                self.draw_view(&mut pass, block);
+            }
+        }
+
+        let scale = 1.0 / params.camera.zoom;
+        // Down to half size the four taps cover the pixel on their own. Past it
+        // they would leave gaps, so they go to the copy whose pixels are half as
+        // wide as one of the screen's.
+        let level = (scale.log2() - 1.0).max(0.0);
+        for n in 1..=(level.ceil() as u32).min(picture::levels(size) - 1) {
+            let Some(area) = self.marks.take_smaller(n) else {
+                continue;
+            };
+            let mut pass = picture_pass(encoder, &kept.levels[n as usize], "picture-halve");
+            pass.set_pipeline(&self.shared.picture_halve_pipeline);
+            pass.set_bind_group(0, &kept.halve[n as usize - 1], &[]);
+            pass.set_scissor_rect(area.x, area.y, area.width, area.height);
+            pass.draw(0..3, 0..1);
+        }
+
+        let turn = params.camera.turn;
+        let (across, down, offset) = screen_map(params.camera, params.pivot);
+        let step = turn.unrotate(Vec2::new((scale - level.exp2()).max(0.0), 0.0));
+        let [r, g, b] = params.backdrop;
+        queue.write_buffer(
+            &kept.uniforms,
+            0,
+            bytemuck::bytes_of(&WindowUniforms {
+                scale: [across.x, down.y],
+                offset: offset.to_array(),
+                doc_size: size.as_vec2().to_array(),
+                skew: [down.x, across.y],
+                backdrop: [r, g, b, 1.0],
+                step: step.to_array(),
+                level,
+                checker: CHECKER,
+            }),
+        );
+        true
+    }
+
+    /// Give the kept picture back, for a document nobody is looking at. The next
+    /// frame that shows it draws another.
+    pub fn release_picture(&mut self) {
+        self.picture = None;
     }
 
     /// Draw what [`Self::prepare_screen`] prepared.
@@ -6406,30 +6752,28 @@ impl CanvasRenderer {
     /// The scissor is left where the page was, so anything drawn afterwards in
     /// the same pass has to set its own. egui does, for every mesh.
     pub fn draw_screen(&self, pass: &mut wgpu::RenderPass<'_>, screen: &ScreenDraw) {
-        let Some(area) = screen.area else { return };
+        let Some((area, draw)) = &screen.page else {
+            return;
+        };
         pass.set_scissor_rect(area.x, area.y, area.width, area.height);
-        self.draw_window(pass, screen.block, &screen.layers);
+        match (draw, &self.picture) {
+            (PageDraw::Layers(block), _) => self.draw_window(pass, *block),
+            (PageDraw::Picture, Some(kept)) => {
+                pass.set_pipeline(&self.shared.picture_window_pipeline);
+                pass.set_bind_group(0, &kept.window, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            // Released between the two calls, which nothing does.
+            (PageDraw::Picture, None) => {}
+        }
     }
 
-    fn draw_window(&self, pass: &mut wgpu::RenderPass<'_>, block: u32, layers: &[LayerDraw]) {
-        pass.set_pipeline(match &self.screen {
-            Screen::Shipped => &self.shared.composite_pipeline,
-            // The pass has cleared the window and that is the picture.
-            Screen::Flat => return,
-            // Every draw is asked, because a slice past the table is the one
-            // index here that comes from a caller. See `unchecked_composite`.
-            Screen::Unchecked(pipeline) => {
-                let held = |slot: u32| (slot as usize) < MAX_SLOTS;
-                if layers
-                    .iter()
-                    .all(|l| held(l.slot) && l.mask.is_none_or(held))
-                {
-                    pipeline
-                } else {
-                    &self.shared.composite_pipeline
-                }
-            }
-        });
+    fn draw_window(&self, pass: &mut wgpu::RenderPass<'_>, block: u32) {
+        // The pass has cleared the window and that is the picture.
+        if self.screen == Screen::Flat {
+            return;
+        }
+        pass.set_pipeline(&self.shared.composite_pipeline);
         self.draw_view(pass, block);
     }
 
@@ -6458,17 +6802,8 @@ impl CanvasRenderer {
     ) -> u32 {
         let block = self.next_view.fetch_add(1, Ordering::Relaxed) % VIEW_BLOCKS * self.view_stride;
         let scale = 1.0 / params.camera.zoom;
-        // Where one screen pixel across and one down go in the document. The
-        // view is only ever turned and scaled, so the first says everything and
-        // the second is written out to be read.
         let turn = params.camera.turn;
-        let across = turn.unrotate(Vec2::new(scale, 0.0));
-        let down = turn.unrotate(Vec2::new(0.0, scale));
-        // Solving `doc = screen.x * across + screen.y * down + offset` for the
-        // pivot mapping to the camera centre. Must stay in step with
-        // `Camera::screen_to_doc`, which the input path uses — if they disagree,
-        // strokes land off the cursor.
-        let offset = params.camera.center - turn.unrotate(params.pivot * scale);
+        let (across, down, offset) = screen_map(params.camera, params.pivot);
         // What one screen pixel reaches *past* the single texel a bilinear tap
         // already spans. Zero at zoom 1 and above, so the filter engages
         // continuously as the camera pulls back rather than switching on at a
@@ -6550,7 +6885,7 @@ impl CanvasRenderer {
                 } else {
                     u32::MAX
                 },
-                checker: 8.0,
+                checker: CHECKER,
                 is_export: if params.export { 1 } else { 0 },
                 per_dab_color: u32::from(params.stroke.per_dab_color),
                 stroke_on_mask: u32::from(params.stroke.on_mask),
@@ -6646,14 +6981,14 @@ impl CanvasRenderer {
         if blends && style.blend != BlendMode::Normal {
             self.commit_blended(device, encoder, slot, pieces, style);
             self.clear_stroke(device, encoder);
-            self.touch_slot(slot);
+            self.touch_slot_in(slot, pieces);
             return;
         }
 
         let aims = self.commit_aims(slot, pieces);
         if aims.is_empty() {
             self.clear_stroke(device, encoder);
-            self.touch_slot(slot);
+            self.touch_slot_in(slot, pieces);
             return;
         }
 
@@ -6773,7 +7108,7 @@ impl CanvasRenderer {
         }
 
         self.clear_stroke(device, encoder);
-        self.touch_slot(slot);
+        self.touch_slot_in(slot, pieces);
     }
 
     /// Every storage tile a set of damaged pieces reaches.
@@ -7094,6 +7429,7 @@ impl CanvasRenderer {
     pub fn clear_stroke(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
         clear_view(encoder, &self.stroke_view, "clear-stroke");
         self.scratch_wet = false;
+        self.marks.dry();
         if !self.has_stroke_color {
             return;
         }
@@ -8029,6 +8365,8 @@ impl CanvasRenderer {
             bind_group,
             last_dest: None,
         });
+        // The preview slot may be the one the float before this used.
+        self.marks.spoil();
         Some(preview_slot)
     }
 
@@ -8052,7 +8390,7 @@ impl CanvasRenderer {
         let (preview_slot, last) = (float.preview_slot, float.last_dest);
         if let Some(restore) = span(last, params.dest) {
             self.render_float(queue, encoder, preview_slot, restore, params);
-            self.touch_slot(preview_slot);
+            self.touch_slot_in(preview_slot, &[restore]);
         }
         if let Some(float) = self.float.as_mut() {
             float.last_dest = params.dest;
@@ -8079,7 +8417,11 @@ impl CanvasRenderer {
             return;
         };
         self.render_float(queue, encoder, slot, damage, params);
-        self.touch_slot(slot);
+        // `render_float` draws over `dest` and restores `damage`, which holds it.
+        self.touch_slot_in(slot, &[damage]);
+        if let Some(dest) = params.dest {
+            self.marks.mark(dest);
+        }
     }
 
     /// Give the floating transform's storage back. No *layer* is written: the
@@ -8829,7 +9171,24 @@ impl CanvasRenderer {
     /// Adding a method that writes a slice means adding a case there — a rule
     /// enforced inside N methods still needs somebody to check that N is all of
     /// them, and that the methods are the only mechanism.
+    ///
+    /// The kept picture is told as well, that all of it may have changed: see
+    /// [`Self::touch_slot_in`] for a writer that knows where it wrote.
     fn touch_slot(&mut self, slot: u32) {
+        self.marks.spoil();
+        self.note_write(slot);
+    }
+
+    /// [`Self::touch_slot`] for a writer that wrote inside `rects` and nowhere
+    /// else.
+    fn touch_slot_in(&mut self, slot: u32, rects: &[PixelRect]) {
+        for rect in rects {
+            self.marks.mark(*rect);
+        }
+        self.note_write(slot);
+    }
+
+    fn note_write(&mut self, slot: u32) {
         if let Some(rev) = self.slot_revisions.get_mut(slot as usize) {
             *rev += 1;
         }
@@ -8893,6 +9252,7 @@ impl CanvasRenderer {
     /// and whatever a third turns out to be — the rule this file applies to
     /// `slot_revision` itself.
     fn touch_all_slots(&mut self) {
+        self.marks.spoil();
         for rev in &mut self.slot_revisions {
             *rev += 1;
         }
@@ -10159,6 +10519,8 @@ impl CanvasRenderer {
             pass.draw(0..3, 0..1);
         }
         self.effects.bakes += 1;
+        // An effect's slice is its own and nothing else records the write.
+        self.marks.spoil();
         Ok(())
     }
 
@@ -11358,7 +11720,7 @@ impl CanvasRenderer {
         bytes: &[u8],
     ) {
         debug_assert_eq!(bytes.len() as u64, rect.area() * 4);
-        self.touch_slot(slot);
+        self.touch_slot_in(slot, &[rect]);
         // As in `read_layer_pieces`: refuse rather than abort. See there.
         if slot as usize >= MAX_SLOTS {
             log::error!("write to slot {slot} beyond the ceiling {MAX_SLOTS}");
@@ -11552,14 +11914,16 @@ fn clear_view(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, labe
     });
 }
 
-/// The composite's pipeline, whatever its target's format and however its
-/// shader was built.
-fn composite_pipeline(
+/// A pass of one triangle over the whole target, `constants` filling in the
+/// shader's overrides.
+fn fullscreen_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     label: &str,
+    entry: &str,
     format: wgpu::TextureFormat,
+    constants: &[(&str, f64)],
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -11572,8 +11936,11 @@ fn composite_pipeline(
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs"),
-            compilation_options: Default::default(),
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants,
+                ..Default::default()
+            },
             targets: &[Some(format.into())],
         }),
         primitive: wgpu::PrimitiveState::default(),
@@ -13207,102 +13574,6 @@ mod tests {
             })
             .collect()
     }
-
-    /// What [`CanvasRenderer::unchecked_composite`] is safe *because of*, read
-    /// out of the shader's text.
-    ///
-    /// Every line that loads a texel, indexes an array, walks a loop, or works
-    /// out what any of them is handed. A failure here is not a formality: the
-    /// pipeline built without wgpu's checks reads wherever these lines say, so
-    /// go through the argument on that function again before changing the list.
-    #[test]
-    fn the_composites_indices_are_the_audited_ones() {
-        let touches = |line: &str| {
-            [
-                "textureLoad(",
-                "textureStore(",
-                "tile_atlas_texel(",
-                "tile_texel(",
-                "tile_load(",
-                "TILE",
-                "MAX_DRAWS",
-                "for (",
-                "while",
-                "loop",
-                "hi = doc_size",
-                "clamp(vec2<i32>",
-                "doc_texels = ",
-                "slot = ",
-                "ptr<",
-                " array<",
-            ]
-            .iter()
-            .any(|s| line.contains(s))
-                || line
-                    .match_indices('[')
-                    .any(|(at, _)| at > 0 && !line[..at].ends_with(' '))
-        };
-        let audited: Vec<&str> = BLEND_PRELUDE_COMPOSITE
-            .lines()
-            .map(|l| l.split("//").next().unwrap_or("").trim())
-            .filter(|l| touches(l))
-            .collect();
-        assert_eq!(audited, AUDITED, "{audited:#?}");
-    }
-
-    const AUDITED: &[&str] = &[
-        "const TILE: i32 = 256;",
-        "const TILE_UNBACKED: u32 = 4294967295u;",
-        "const TILE_PAGE_SHIFT: u32 = 16u;",
-        "const TILE_Y_SHIFT: u32 = 8u;",
-        "const TILE_X_SHIFT: u32 = 0u;",
-        "const TILE_MINIFY_TAPS: i32 = 4;",
-        "fn tile_atlas_texel(entry: u32, p: vec2<i32>, t: vec2<i32>) -> vec2<i32> {",
-        "i32((entry >> TILE_X_SHIFT) & 255u),",
-        "i32((entry >> TILE_Y_SHIFT) & 255u),",
-        "return cell * TILE + (p - t * TILE);",
-        "fn tile_load(",
-        "let t = p / TILE;",
-        "let entry = textureLoad(table, t, slot, 0).r;",
-        "if (entry == TILE_UNBACKED) {",
-        "return textureLoad(atlas, tile_atlas_texel(entry, p, t), i32(entry >> TILE_PAGE_SHIFT), 0);",
-        "fn tile_texel(",
-        "return textureLoad(",
-        "tile_atlas_texel(entry, p, t),",
-        "i32(entry >> TILE_PAGE_SHIFT),",
-        "let hi = doc_size - vec2<i32>(1);",
-        "let lo = clamp(vec2<i32>(base), vec2<i32>(0), hi);",
-        "let up = clamp(vec2<i32>(base) + vec2<i32>(1), vec2<i32>(0), hi);",
-        "let t_lo = lo / TILE;",
-        "let t_up = up / TILE;",
-        "let entry = textureLoad(table, t_lo, slot, 0).r;",
-        "if (entry == TILE_UNBACKED) {",
-        "let c00 = tile_texel(atlas, entry, vec2<i32>(lo.x, lo.y), t_lo);",
-        "let c10 = tile_texel(atlas, entry, vec2<i32>(up.x, lo.y), t_lo);",
-        "let c01 = tile_texel(atlas, entry, vec2<i32>(lo.x, up.y), t_lo);",
-        "let c11 = tile_texel(atlas, entry, vec2<i32>(up.x, up.y), t_lo);",
-        "let c00 = tile_load(atlas, table, slot, vec2<i32>(lo.x, lo.y), empty);",
-        "let c10 = tile_load(atlas, table, slot, vec2<i32>(up.x, lo.y), empty);",
-        "let c01 = tile_load(atlas, table, slot, vec2<i32>(lo.x, up.y), empty);",
-        "let c11 = tile_load(atlas, table, slot, vec2<i32>(up.x, up.y), empty);",
-        "let n = clamp(i32(ceil(spread.z)) + 1, 1, TILE_MINIFY_TAPS);",
-        "for (var j = 0; j < n; j = j + 1) {",
-        "for (var i = 0; i < n; i = i + 1) {",
-        "const MAX_DRAWS: u32 = 191u;",
-        "layers: array<vec4<f32>, MAX_DRAWS>,",
-        "extra: array<vec4<f32>, MAX_DRAWS>,",
-        "let n = clamp(i32(ceil(spread.z)) + 1, 1, TILE_MINIFY_TAPS);",
-        "for (var j = 0; j < n; j = j + 1) {",
-        "for (var i = 0; i < n; i = i + 1) {",
-        "var pos = array<vec2<f32>, 3>(",
-        "return vec4<f32>(pos[vi], 0.0, 1.0);",
-        "let doc_texels = vec2<i32>(v.doc_size);",
-        "for (var i = 0u; i < v.layer_count; i = i + 1u) {",
-        "let params = v.layers[i];",
-        "let slot = i32(params.z);",
-        "let extra = v.extra[i];",
-        "let mask_slot = i32(extra.x);",
-    ];
 
     /// **Three numbers have to agree, and this is what says so.**
     ///

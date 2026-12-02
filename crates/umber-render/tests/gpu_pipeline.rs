@@ -4613,29 +4613,11 @@ fn the_windows_shared_pass_draws_what_the_whole_composite_does() {
                 minify: true,
             };
             let whole = composite_frame(h.gpu, &h.canvas, &params);
-            let shared = drawn_frame(h.gpu, |enc, view| {
-                let page =
-                    h.canvas
-                        .prepare_screen(&h.gpu.queue, &params, (lo, hi), UVec2::splat(64));
-                let [r, g, b] = backdrop.map(f64::from);
-                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: None,
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                h.canvas.draw_screen(&mut pass, &page);
-            });
+            // From the layers, so that the two are one shader and can be held to
+            // the byte. The kept picture has a test of its own.
+            h.canvas.set_screen(Screen::Direct);
+            let shared = window_frame(h.gpu, &mut h.canvas, &params, (lo, hi));
+            h.canvas.set_screen(Screen::Shipped);
             for y in 0..64u32 {
                 for x in 0..64u32 {
                     let at = ((y * 64 + x) * 4) as usize;
@@ -9080,6 +9062,43 @@ fn composite_frame(gpu: &Gpu, canvas: &CanvasRenderer, params: &CompositeParams<
     })
 }
 
+/// The window as it is drawn, with the canvas between the corners `canvas_at`.
+fn window_frame(
+    gpu: &Gpu,
+    canvas: &mut CanvasRenderer,
+    params: &CompositeParams<'_>,
+    canvas_at: (Vec2, Vec2),
+) -> Vec<u8> {
+    drawn_frame(gpu, |enc, view| {
+        let page = canvas.prepare_screen(
+            &gpu.device,
+            &gpu.queue,
+            enc,
+            params,
+            canvas_at,
+            UVec2::splat(64),
+        );
+        let [r, g, b] = params.backdrop.map(f64::from);
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        canvas.draw_screen(&mut pass, &page);
+    })
+}
+
 /// What `draw` puts in a 64-square offscreen target, RGBA8 row-major.
 fn drawn_frame(
     gpu: &Gpu,
@@ -9643,96 +9662,417 @@ fn a_tap_at_the_canvas_edge_clamps_rather_than_reading_the_padding() {
     );
 }
 
-/// What Settings, Performance measures is the canvas somebody paints on: the
-/// same picture without wgpu's checks, and nothing at all for the flat one. And
-/// neither reaches an export, which goes on being made while a run is up.
-///
-/// Sparse on purpose, a canvas that fills no page, and cameras over its edges:
-/// the taps that meet the clamp, an absent tile and a tile boundary are where a
-/// shader with its checks off would answer something else.
+/// What Settings, Performance measures is the canvas somebody paints on, drawn
+/// the way its row says, and nothing at all for the flat one. None of it reaches
+/// an export, which goes on being made while a run is up.
 #[test]
 fn the_screens_a_measurement_draws_are_the_screen_and_nothing_else() {
-    let h = harness_or_skip!();
+    let mut h = harness_or_skip!();
+    h.stamp(&[dab(20.0, 24.0, 18.0, 0.4), dab(44.0, 40.0, 14.0, 0.9)]);
+    let green = Color::from_srgb_u8(30, 160, 90, 255);
+    h.commit_to(0, green, 0.8, BrushMode::Paint);
+    let stack = [layer(0, 1.0, BlendMode::Normal)];
+    let camera = Camera::fit(Vec2::splat(64.0), Vec2::splat(64.0));
+    let params = CompositeParams {
+        camera: &camera,
+        pivot: Vec2::splat(32.0),
+        layers: &stack,
+        active_index: 0,
+        stroke: StrokeStyle::default(),
+        backdrop: [0.0; 3],
+        export: false,
+        minify: true,
+    };
+    let exported = h.canvas.export_rgba(&h.gpu.device, &h.gpu.queue, &stack);
+    let whole = composite_frame(h.gpu, &h.canvas, &params);
+    let mut frame = |screen| {
+        h.canvas.set_screen(screen);
+        let got = window_frame(
+            h.gpu,
+            &mut h.canvas,
+            &params,
+            (Vec2::ZERO, Vec2::splat(64.0)),
+        );
+        let export = h.canvas.export_rgba(&h.gpu.device, &h.gpu.queue, &stack);
+        assert!(export == exported, "{screen:?} reached an export");
+        got
+    };
+    let shipped = frame(Screen::Shipped);
+    assert_eq!(frame(Screen::Direct), whole);
+    assert_eq!(frame(Screen::Redrawn), shipped);
+    let flat = frame(Screen::Flat);
+    assert!(flat.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]));
+    assert_ne!(flat, shipped);
+    assert_eq!(frame(Screen::Shipped), shipped);
+}
+
+/// How far apart two frames are at their worst.
+fn apart(a: &[u8], b: &[u8]) -> u8 {
+    a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+}
+
+/// **The kept picture is the document, whatever has just been done to it.**
+///
+/// It is brought up to date from what each method says it wrote, so the failure
+/// here is one that forgot: a piece of the page goes on showing what used to be
+/// there. Every way the canvas can change is done in turn, and after each the
+/// picture brought up to date has to be the one drawn from nothing, to the byte.
+/// Both are drawn by one shader, so there is nothing to round.
+///
+/// 700 by 500, so a tile and a cell both stop short of the edge, and looked at
+/// three ways: the whole page, which is far enough out to need the smaller
+/// copies, and two corners of it at full size and turned.
+#[test]
+fn the_kept_picture_is_the_document_whatever_is_done_to_it() {
+    let mut h = harness_or_skip!();
     let gpu = h.gpu;
-    let mut canvas = tiled_canvas(gpu, 3);
-    // Every texel its own, so one read from anywhere else shows.
-    let noise = |x: u32, y: u32, width: u32, height: u32, seed: u32| -> (PixelRect, Vec<u8>) {
-        let bytes = (0..width * height)
-            .flat_map(|i| {
-                let n = (i + seed).wrapping_mul(2_654_435_761);
-                [(n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8, 255]
-            })
-            .collect();
-        let rect = PixelRect {
+    h.canvas = tiled_canvas(gpu, 4);
+    h.canvas.mark_mask_slot(3);
+
+    struct Page {
+        layers: Vec<LayerDraw>,
+        active: u32,
+        stroke: StrokeStyle,
+    }
+    let red = Color::from_srgb_u8(200, 40, 30, 255);
+    let mut page = Page {
+        layers: vec![
+            layer(0, 1.0, BlendMode::Normal),
+            layer(1, 1.0, BlendMode::Normal),
+        ],
+        active: 1,
+        stroke: StrokeStyle {
+            color: red,
+            opacity: 0.7,
+            ..StrokeStyle::default()
+        },
+    };
+
+    fn look(h: &mut Harness, page: &Page) -> Vec<Vec<u8>> {
+        let size = h.canvas.doc_size().as_vec2();
+        [
+            (Vec2::new(64.0, 448.0), 1.0, 0.0),
+            (Vec2::new(600.0, 200.0), 0.6, 33.0),
+            (size * 0.5, 64.0 / size.max_element(), 0.0),
+        ]
+        .map(|(center, zoom, turn)| {
+            let camera = Camera {
+                center,
+                zoom,
+                turn: umber_core::Turn::from_degrees(turn),
+            };
+            window_frame(
+                h.gpu,
+                &mut h.canvas,
+                &CompositeParams {
+                    camera: &camera,
+                    pivot: Vec2::splat(32.0),
+                    layers: &page.layers,
+                    active_index: page.active,
+                    stroke: page.stroke,
+                    backdrop: [0.0; 3],
+                    export: false,
+                    minify: true,
+                },
+                (Vec2::ZERO, Vec2::splat(64.0)),
+            )
+        })
+        .to_vec()
+    }
+    fn line(y: f32) -> Vec<Dab> {
+        (0..70)
+            .map(|i| dab(i as f32 * 10.0, y, 14.0, 0.8))
+            .collect()
+    }
+    fn block(x: u32, y: u32, width: u32, height: u32) -> PixelRect {
+        PixelRect {
             x,
             y,
             width,
             height,
-        };
-        (rect, bytes)
-    };
-    for (slot, (rect, bytes)) in [
-        (0, noise(0, 0, 300, TILED_H, 1)),
-        (0, noise(600, 260, 100, 240, 2)),
-        (1, noise(200, 100, 500, 300, 3)),
-        // The mask, stored in part.
-        (2, noise(250, 0, 400, 260, 4)),
-    ] {
-        canvas.write_layer_rect(&gpu.device, &gpu.queue, slot, rect, &bytes);
+        }
     }
-    let draws = [
-        layer(0, 1.0, BlendMode::Normal),
-        LayerDraw {
-            mask: Some(2),
-            ..layer(1, 0.7, BlendMode::Multiply)
-        },
-    ];
-    let unchecked = canvas
-        .unchecked_composite(&gpu.device, TARGET_FORMAT)
-        .expect("a canvas whose atlas is whole");
-
-    let (w, hh) = (TILED_W as f32, TILED_H as f32);
-    let looks = [
-        (0.09, Vec2::new(w * 0.5, hh * 0.5)),
-        (0.31, Vec2::new(256.0, 256.0)),
-        (1.0, Vec2::new(256.3, 255.8)),
-        (3.7, Vec2::new(w, hh)),
-        (6.0, Vec2::ZERO),
-        (1.0, Vec2::new(-4000.0, -4000.0)),
-    ];
-    let mut differ = 0;
-    for (zoom, centre) in looks {
-        let view = |canvas: &CanvasRenderer, draws: &[LayerDraw], export| {
-            tiled_view(gpu, canvas, draws, zoom, centre, true, export)
+    fn float_to(h: &mut Harness, by: Vec2, commit: bool) {
+        let source = block(20, 400, 300, 80);
+        let mut xf = Transform::identity(source);
+        xf.offset = by;
+        let size = h.canvas.doc_size();
+        let params = FloatParams {
+            inverse: xf.inverse(),
+            dest: xf.dest_rect(size),
         };
-        let shipped = view(&canvas, &draws, false);
-        let exported = view(&canvas, &draws, true);
+        let mut enc = h.encoder();
+        if commit {
+            let damage = xf.damage(size, true).unwrap();
+            h.canvas
+                .commit_float(&h.gpu.queue, &mut enc, damage, &params);
+        } else {
+            h.canvas.draw_float(&h.gpu.queue, &mut enc, &params);
+        }
+        h.gpu.queue.submit(Some(enc.finish()));
+    }
+    fn lift(h: &mut Harness, page: &mut Page) {
+        let slot = h
+            .canvas
+            .begin_float(
+                &h.gpu.device,
+                &h.gpu.queue,
+                4,
+                &FloatSource {
+                    slot: 0,
+                    rect: block(20, 400, 300, 80),
+                    pixels: None,
+                    mask: None,
+                },
+            )
+            .unwrap();
+        page.layers[0].slot = slot;
+    }
 
-        canvas.set_screen(Screen::Unchecked(unchecked.clone()));
-        assert_eq!(view(&canvas, &draws, false), shipped, "at zoom {zoom}");
-        assert_eq!(view(&canvas, &draws, true), exported);
-        // A slice past the page table is the one index a caller supplies, so it
-        // has to come out as the checked shader answers it.
-        let past = [layer(4_000_000, 1.0, BlendMode::Normal)];
-        let got = view(&canvas, &past, false);
-        canvas.set_screen(Screen::Shipped);
-        assert_eq!(got, view(&canvas, &past, false));
+    type Act = fn(&mut Harness, &mut Page);
+    let acts: &[(&str, bool, Act)] = &[
+        ("a write", true, |h, _| {
+            h.write_block(0, block(30, 410, 260, 60), [30, 90, 200, 255])
+        }),
+        ("a stroke begun", true, |h, _| h.stamp(&line(430.0))),
+        ("a stroke carried on", true, |h, _| h.stamp(&line(200.0))),
+        ("its colour", true, |_, p| {
+            p.stroke.color = Color::from_srgb_u8(20, 160, 40, 255)
+        }),
+        // On a layer with nothing on it yet, so it shows only with the next.
+        ("its mode", false, |_, p| {
+            p.stroke.blend = BlendMode::Multiply
+        }),
+        ("its layer", true, |_, p| p.active = 0),
+        ("a stroke abandoned", true, |h, _| {
+            let mut enc = h.encoder();
+            h.canvas.clear_stroke(&h.gpu.device, &mut enc);
+            h.gpu.queue.submit(Some(enc.finish()));
+        }),
+        ("the stroke after it", true, |h, p| {
+            p.stroke.blend = BlendMode::Normal;
+            p.active = 1;
+            h.stamp(&line(440.0));
+        }),
+        // What is committed is the stroke that was showing.
+        ("a commit", false, |h, p| {
+            let (color, opacity) = (p.stroke.color, p.stroke.opacity);
+            h.commit_to(1, color, opacity, BrushMode::Paint);
+        }),
+        ("a blended commit", true, |h, _| {
+            h.stamp(&line(210.0));
+            h.commit_blended_to(1, Color::WHITE, 0.5, BrushMode::Paint, BlendMode::Screen);
+        }),
+        ("an eraser", true, |h, p| {
+            p.stroke.mode = BrushMode::Erase;
+            h.stamp(&[dab(64.0, 448.0, 30.0, 0.5), dab(600.0, 200.0, 20.0, 0.5)]);
+        }),
+        ("an erasing commit", false, |h, p| {
+            h.commit_to(1, Color::WHITE, p.stroke.opacity, BrushMode::Erase);
+            p.stroke.mode = BrushMode::Paint;
+        }),
+        ("an opacity", true, |_, p| p.layers[1].opacity = 0.4),
+        ("a layer's mode", true, |_, p| {
+            p.layers[1].blend = BlendMode::Difference.index()
+        }),
+        ("an order", true, |_, p| p.layers.swap(0, 1)),
+        ("a hidden layer", true, |_, p| p.layers[0].visible = false),
+        ("a background", true, |h, p| {
+            p.layers[0].visible = true;
+            h.set_background(Background::opaque(Color::from_srgb_u8(240, 220, 180, 255)));
+        }),
+        ("a mask", false, |_, p| p.layers[1].mask = Some(3)),
+        ("a stroke on it", true, |h, p| {
+            p.active = 1;
+            p.stroke.on_mask = true;
+            p.stroke.color = Color::BLACK;
+            h.stamp(&line(450.0));
+        }),
+        ("a stroke on it abandoned", true, |h, p| {
+            let mut enc = h.encoder();
+            h.canvas.clear_stroke(&h.gpu.device, &mut enc);
+            h.gpu.queue.submit(Some(enc.finish()));
+            p.stroke.on_mask = false;
+        }),
+        ("a mask hiding", true, |h, _| {
+            h.write_block(3, block(0, 380, 120, 120), [0, 0, 0, 255])
+        }),
+        ("a mask taken off and wiped", true, |h, p| {
+            p.layers[1].mask = None;
+            h.canvas.fill_layer_white(&h.gpu.queue, 3);
+            p.layers[1].slot = 0;
+        }),
+        ("a float lifted", false, |h, p| {
+            p.layers.swap(0, 1);
+            p.layers[1].blend = BlendMode::Normal.index();
+            lift(h, p);
+            float_to(h, Vec2::ZERO, false);
+        }),
+        ("a float moved", true, |h, _| {
+            float_to(h, Vec2::new(40.0, -30.0), false)
+        }),
+        ("a float moved on", true, |h, _| {
+            float_to(h, Vec2::new(300.0, -200.0), false)
+        }),
+        // Into the slot the last one had, with nothing about the stack changed.
+        ("another float in its place", true, |h, p| {
+            h.canvas.end_float(&h.gpu.queue);
+            lift(h, p);
+            float_to(h, Vec2::new(0.0, 20.0), false);
+        }),
+        ("a float put down", true, |h, p| {
+            float_to(h, Vec2::new(0.0, -15.0), true);
+            h.canvas.end_float(&h.gpu.queue);
+            p.layers[0].slot = 0;
+        }),
+        ("a flip", true, |h, _| {
+            h.canvas
+                .flip_layers(&h.gpu.device, &h.gpu.queue, &[0, 1], FlipAxis::Vertical)
+                .unwrap();
+        }),
+        ("a layer wiped", true, |h, _| {
+            h.canvas.clear_layer(&h.gpu.queue, 1)
+        }),
+        ("a canvas resized", true, |h, _| {
+            h.canvas.resize(
+                &h.gpu.device,
+                &h.gpu.queue,
+                UVec2::new(640, 530),
+                Anchor::Centre,
+                4,
+            )
+        }),
+        ("everything wiped", true, |h, _| {
+            h.canvas.clear_all_layers(&h.gpu.queue)
+        }),
+    ];
 
-        canvas.set_screen(Screen::Flat);
-        let flat = view(&canvas, &draws, false);
-        assert!(
-            flat.as_chunks::<4>()
-                .0
-                .iter()
-                .all(|px| *px == [0, 0, 0, 255]),
-            "a canvas was drawn"
+    let mut last = look(&mut h, &page);
+    for (what, shows, act) in acts {
+        act(&mut h, &mut page);
+        let kept = look(&mut h, &page);
+        h.canvas.release_picture();
+        let fresh = look(&mut h, &page);
+        for (i, (kept, fresh)) in kept.iter().zip(&fresh).enumerate() {
+            assert!(
+                kept == fresh,
+                "after {what}, view {i} is {} levels out",
+                apart(kept, fresh)
+            );
+        }
+        // A step that changed nothing would be a step that tested nothing.
+        if *shows {
+            assert!(last != kept, "{what} did not show");
+        }
+
+        // And it is the picture the layers make, at full size where neither has
+        // a filter to differ by.
+        let camera = Camera {
+            center: Vec2::new(64.0, 448.0),
+            zoom: 1.0,
+            turn: umber_core::Turn::NONE,
+        };
+        let direct = composite_frame(
+            gpu,
+            &h.canvas,
+            &CompositeParams {
+                camera: &camera,
+                pivot: Vec2::splat(32.0),
+                layers: &page.layers,
+                active_index: page.active,
+                stroke: page.stroke,
+                backdrop: [0.0; 3],
+                export: false,
+                minify: true,
+            },
         );
-        assert_eq!(view(&canvas, &draws, true), exported);
-        canvas.set_screen(Screen::Shipped);
-        assert_eq!(view(&canvas, &draws, false), shipped);
-        differ += usize::from(shipped != flat);
+        let off = apart(&kept[0], &direct);
+        assert!(off <= 2, "after {what} it is {off} levels from the layers");
+        last = kept;
     }
-    assert!(differ >= 5, "there was a picture to leave out");
+}
+
+/// A layer's effect is written by the bake and by nothing a slot's counter sees.
+#[test]
+fn the_kept_picture_follows_an_effect() {
+    let mut h = harness_or_skip!();
+    h.write_block(
+        0,
+        PixelRect {
+            x: 16,
+            y: 16,
+            width: 16,
+            height: 16,
+        },
+        [200, 30, 30, 255],
+    );
+    let draw = layer(0, 1.0, BlendMode::Normal);
+    let camera = Camera::fit(Vec2::splat(64.0), Vec2::splat(64.0));
+    let mut look = |distance: f32, fresh: bool| {
+        let effects = [shadow(Color::BLACK, 180.0, distance)];
+        let baked = h.bake(&[effected(draw, &effects)], 1);
+        if fresh {
+            h.canvas.release_picture();
+        }
+        window_frame(
+            h.gpu,
+            &mut h.canvas,
+            &CompositeParams {
+                camera: &camera,
+                pivot: Vec2::splat(32.0),
+                layers: &baked.draws,
+                active_index: u32::MAX,
+                stroke: StrokeStyle::default(),
+                backdrop: [0.0; 3],
+                export: false,
+                minify: true,
+            },
+            (Vec2::ZERO, Vec2::splat(64.0)),
+        )
+    };
+    let near = look(6.0, false);
+    let far = look(20.0, false);
+    assert!(near != far);
+    assert!(far == look(20.0, true), "the shadow was left where it was");
+}
+
+/// Dragging a layer's opacity changes every pixel on every frame. Where the page
+/// is far larger than what shows it, that is drawn from the layers until it
+/// stops, and then the picture catches up.
+#[test]
+fn a_page_that_changes_every_frame_is_still_right() {
+    let h = harness_or_skip!();
+    let gpu = h.gpu;
+    let mut canvas = tiled_canvas(gpu, 1);
+    fill_tiled_slot(gpu, &mut canvas, 0, [200, 60, 30, 255]);
+    let camera = Camera::fit(canvas.doc_size().as_vec2(), Vec2::splat(64.0));
+    let mut look = |opacity: f32| {
+        let stack = [layer(0, opacity, BlendMode::Normal)];
+        let params = CompositeParams {
+            camera: &camera,
+            pivot: Vec2::splat(32.0),
+            layers: &stack,
+            active_index: 0,
+            stroke: StrokeStyle::default(),
+            backdrop: [0.0; 3],
+            export: false,
+            minify: true,
+        };
+        let got = window_frame(gpu, &mut canvas, &params, (Vec2::ZERO, Vec2::splat(64.0)));
+        let whole = composite_frame(gpu, &canvas, &params);
+        let at = (32 * 64 + 32) * 4;
+        assert!(
+            apart(&got[at..at + 4], &whole[at..at + 4]) <= 2,
+            "at {opacity}"
+        );
+        got == whole
+    };
+    let from_layers: Vec<bool> = [0.9, 0.8, 0.7, 0.6, 0.6, 0.6, 0.5].map(&mut look).to_vec();
+    // The flat middle cannot tell the two apart, but the page's soft edges can.
+    assert!(
+        from_layers[1..4].iter().all(|same| *same),
+        "{from_layers:?}"
+    );
 }
 
 /// A **mask's** empty value is white, not zero.

@@ -28,6 +28,18 @@
 // costs uniform bytes and the upload and nothing per fragment.
 const MAX_DRAWS: u32 = 191u;
 
+// What a pipeline is built for, settled before the chip's compiler sees it. Both
+// false is every composite there was before the window had a picture to read.
+//
+// `AT_TEXELS`: every pixel drawn sits on a texel's centre, because the target is
+// the document at its own size. A filtered read is then one texel and is asked
+// for as one.
+override AT_TEXELS: bool = false;
+// `PLAIN`: every draw is Normal and has no mask, and so is the stroke. A
+// compiler that has to hold twenty-four blend modes ready for every layer of
+// every pixel runs a small chip out of registers, whichever one is used.
+override PLAIN: bool = false;
+
 struct View {
     // doc = screen * scale + offset + screen.yx * skew
     //
@@ -160,6 +172,9 @@ struct View {
 // `samp` is clamp-to-edge, which is what an offset past the canvas border wants
 // and is the same thing `tile_bilinear` reproduces by hand for the atlas.
 fn scratch_box(tex: texture_2d<f32>, uv: vec2<f32>, spread: vec3<f32>) -> vec4<f32> {
+    if (AT_TEXELS) {
+        return textureLoad(tex, vec2<i32>(uv * v.doc_size), 0);
+    }
     let n = clamp(i32(ceil(spread.z)) + 1, 1, TILE_MINIFY_TAPS);
     // The exact identity at zoom 1 and above — see `tile_box`, whose tap count
     // this must agree with or the wet stroke is filtered differently from the
@@ -199,6 +214,9 @@ fn scratch_box(tex: texture_2d<f32>, uv: vec2<f32>, spread: vec3<f32>) -> vec4<f
 // nearly transparent tap as heavily as an opaque one, so the rim of a smudged
 // stroke would drag its own faint colour into the average.
 fn stroke_rgb(uv: vec2<f32>, spread: vec3<f32>) -> vec3<f32> {
+    if (PLAIN) {
+        return v.stroke_color.rgb;
+    }
     let picked = scratch_box(stroke_color_tex, uv, spread);
     // Un-premultiply. Where a smudging stroke has laid nothing down yet the
     // sample is all zeroes, and dividing would be a NaN, so the uniform colour
@@ -238,19 +256,25 @@ fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(pos[vi], 0.0, 1.0);
 }
 
-@fragment
-fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let screen = frag.xy;
-    let doc = screen * v.scale + v.offset + screen.yx * v.skew;
-    let uv = doc / v.doc_size;
-
-    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
-        if (v.is_export == 1u) {
-            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        }
-        return vec4<f32>(v.backdrop.rgb, 1.0);
+// One layer or mask at `doc`.
+fn slot_at(
+    atlas: texture_2d_array<f32>,
+    slot: i32,
+    doc: vec2<f32>,
+    spread: vec3<f32>,
+    doc_texels: vec2<i32>,
+    empty: vec4<f32>,
+) -> vec4<f32> {
+    if (AT_TEXELS) {
+        return tile_load(atlas, page_table, slot, vec2<i32>(doc), empty);
     }
+    return tile_box(atlas, page_table, slot, doc, spread, doc_texels, empty);
+}
 
+// The whole stack at one point of the document, over its background,
+// premultiplied linear. Everything below draws this and differs in what it does
+// with it.
+fn stack(doc: vec2<f32>, uv: vec2<f32>) -> vec4<f32> {
     // How far past one texel this screen pixel reaches. Zero at zoom 1 and
     // above, and zero for every internal consumer of this pass whatever its
     // zoom — see `CompositeParams::minify`.
@@ -289,13 +313,16 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     for (var i = 0u; i < v.layer_count; i = i + 1u) {
         let params = v.layers[i];
         let opacity = params.x;
-        let mode = u32(params.y);
+        var mode = u32(params.y);
+        if (PLAIN) {
+            mode = 0u;
+        }
         let slot = i32(params.z);
         let visible = params.w > 0.5;
 
         let extra = v.extra[i];
         let mask_slot = i32(extra.x);
-        let has_mask = extra.y > 0.5;
+        let has_mask = !PLAIN && extra.y > 0.5;
         let clipped = extra.z > 0.5;
 
         // A hidden layer still has to bound whatever is clipped to it, to
@@ -316,7 +343,7 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         // stroke may be going onto it.
         var lay = vec4<f32>(0.0);
         if (extra.w < 0.5) {
-            lay = tile_box(layer_tex, page_table, slot, doc, spread, doc_texels, vec4<f32>(0.0));
+            lay = slot_at(layer_tex, slot, doc, spread, doc_texels, vec4<f32>(0.0));
         }
         let stroke_here = i == v.active_index;
         let cov = coverage * v.stroke_color.a;
@@ -345,9 +372,7 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         // the linear multiplier, so this is the byte over 255 and nothing else.
         var m = 1.0;
         if (has_mask) {
-            m = tile_box(
-                mask_tex, page_table, mask_slot, doc, spread, doc_texels, vec4<f32>(1.0)
-            ).r;
+            m = slot_at(mask_tex, mask_slot, doc, spread, doc_texels, vec4<f32>(1.0)).r;
         }
         // A stroke on the mask previews by blending into `m` here. THIS MUST
         // STAY IDENTICAL to what `commit.wgsl` writes into the mask slice —
@@ -375,7 +400,7 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 // matches the commit, and matching the commit is the whole
                 // point. Anything else goes through `composite_over`, which is
                 // the same function `commit.wgsl`'s blended path calls.
-                if (v.stroke_blend == 0u) {
+                if (PLAIN || v.stroke_blend == 0u) {
                     lay = s + lay * (1.0 - s.a);
                 } else {
                     lay = composite_over(lay, s, v.stroke_blend);
@@ -406,10 +431,33 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // one. It is applied before the export branch on purpose: an export of a
     // white-backed document must come out opaque white, and a transparent one
     // must still come out with its alpha, and both fall out of the same line.
-    acc = vec4<f32>(
+    return vec4<f32>(
         acc.rgb + v.background.rgb * (1.0 - acc.a),
         acc.a + v.background.a * (1.0 - acc.a),
     );
+}
+
+// The document itself, into the picture the window is drawn from. The target is
+// as large as the document and encodes for itself, so there is nothing to add.
+@fragment
+fn fs_picture(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    return stack(frag.xy, frag.xy / v.doc_size);
+}
+
+@fragment
+fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let screen = frag.xy;
+    let doc = screen * v.scale + v.offset + screen.yx * v.skew;
+    let uv = doc / v.doc_size;
+
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
+        if (v.is_export == 1u) {
+            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        }
+        return vec4<f32>(v.backdrop.rgb, 1.0);
+    }
+
+    let acc = stack(doc, uv);
 
     if (v.is_export == 1u) {
         // PNG wants straight alpha, so undo the premultiply. Fully transparent

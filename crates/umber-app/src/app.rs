@@ -169,9 +169,6 @@ struct Graphics {
     /// Listening for the chip to finish frames, while anybody is looking at the
     /// figures. See [`crate::gpuclock`].
     gpu_clock: Option<GpuClock>,
-    /// The composite without wgpu's checks, for the one configuration of a
-    /// measurement that wants it and not a frame longer.
-    unchecked: Option<wgpu::RenderPipeline>,
 }
 
 impl Graphics {
@@ -4993,7 +4990,14 @@ impl UmberApp {
         // Presence was established above, before the surface was acquired, so
         // that a missing renderer is not a frame abandoned with a swapchain
         // image in hand.
-        let Some(canvas) = gfx.canvases.get_mut(&self.editor.session.active_id()) else {
+        let front = self.editor.session.active_id();
+        // Only the document in front is looked at, so only it keeps a picture.
+        for (id, behind) in &mut gfx.canvases {
+            if *id != front {
+                behind.release_picture();
+            }
+        }
+        let Some(canvas) = gfx.canvases.get_mut(&front) else {
             return;
         };
         canvas.begin_frame();
@@ -5100,24 +5104,12 @@ impl UmberApp {
         canvas.drive_thumb(&gfx.gpu.device, &mut encoder);
 
         // What a measurement changes about the canvas, all of it: a camera of
-        // its own and a pipeline of its own, both put down again below. The
-        // pipeline is built while the run says what is coming, in a frame that
-        // is not counted.
-        if !self.editor.perf.wants_unchecked() {
-            gfx.unchecked = None;
-        } else if gfx.unchecked.is_none() {
-            gfx.unchecked = canvas.unchecked_composite(&gfx.gpu.device, gfx.config.format);
-            if gfx.unchecked.is_none() {
-                self.editor.perf.leave_out();
-            }
-        }
+        // its own and a way of drawing, both put down again below.
         canvas.set_screen(match plan.canvas {
             perf::Canvas::Shipped => Screen::Shipped,
             perf::Canvas::Flat => Screen::Flat,
-            perf::Canvas::Unchecked => gfx
-                .unchecked
-                .clone()
-                .map_or(Screen::Shipped, Screen::Unchecked),
+            perf::Canvas::Direct => Screen::Direct,
+            perf::Canvas::Redrawn => Screen::Redrawn,
         });
         let camera = plan.view.camera(
             &self.editor.camera,
@@ -5127,7 +5119,9 @@ impl UmberApp {
         let backdrop = self.editor.palette().backdrop_display();
         let (middle, half) = (self.editor.canvas_pivot, self.editor.canvas_size * 0.5);
         let page = canvas.prepare_screen(
+            &gfx.gpu.device,
             &gfx.gpu.queue,
+            &mut encoder,
             &CompositeParams {
                 camera: &camera,
                 pivot: self.editor.canvas_pivot,
@@ -7240,7 +7234,6 @@ impl ApplicationHandler<Wake> for UmberApp {
             // window reported, so nothing is owed.
             reconfigure_pending: false,
             gpu_clock: None,
-            unchecked: None,
         });
 
         // A document from the command line, which is what a file association

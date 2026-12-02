@@ -267,9 +267,11 @@ pub enum Canvas {
     Shipped,
     /// A flat colour. The pass is still there and draws nothing.
     Flat,
-    /// The same shader built without wgpu's own checks. See
-    /// `CanvasRenderer::unchecked_composite`.
-    Unchecked,
+    /// Out of the layers instead of the kept picture. See
+    /// `CanvasRenderer::prepare_screen`.
+    Direct,
+    /// From a picture drawn again in full for every frame.
+    Redrawn,
 }
 
 /// Where the canvas is looked at from for one frame.
@@ -319,19 +321,21 @@ pub enum Config {
     Neither,
     FullSize,
     Away,
-    Unchecked,
+    Redrawn,
+    Direct,
 }
 
 impl Config {
     /// The order they are run in, which is the order they are read in.
-    pub const ALL: [Config; 7] = [
+    pub const ALL: [Config; 8] = [
         Config::Shipped,
         Config::NoCanvas,
         Config::NoInterface,
         Config::Neither,
         Config::FullSize,
         Config::Away,
-        Config::Unchecked,
+        Config::Redrawn,
+        Config::Direct,
     ];
 
     pub fn label(self) -> &'static str {
@@ -342,7 +346,8 @@ impl Config {
             Config::Neither => "Without either",
             Config::FullSize => "Canvas at 100%",
             Config::Away => "Canvas out of view",
-            Config::Unchecked => "Canvas without shader checks",
+            Config::Redrawn => "All layers drawn again",
+            Config::Direct => "Drawn the old way",
         }
     }
 
@@ -374,8 +379,12 @@ impl Config {
                 view: View::Away,
                 ..shipped
             },
-            Config::Unchecked => Plan {
-                canvas: Canvas::Unchecked,
+            Config::Redrawn => Plan {
+                canvas: Canvas::Redrawn,
+                ..shipped
+            },
+            Config::Direct => Plan {
+                canvas: Canvas::Direct,
                 ..shipped
             },
         }
@@ -657,23 +666,6 @@ impl Perf {
         let run = self.run.as_ref()?;
         let of = Config::ALL.len();
         Some(((run.at + 1).min(of), of, Config::ALL.get(run.at).copied()))
-    }
-
-    /// Whether the shader without checks is wanted: from before the first frame
-    /// that draws with it, so that building it is in nobody's time.
-    pub fn wants_unchecked(&self) -> bool {
-        self.run
-            .as_ref()
-            .is_some_and(|r| Config::ALL.get(r.at) == Some(&Config::Unchecked))
-    }
-
-    /// The configuration coming up cannot be drawn on this machine. It is left
-    /// out of the table rather than filled in with something else.
-    pub fn leave_out(&mut self) {
-        if let Some(run) = self.run.as_mut() {
-            run.at += 1;
-            run.stage = Stage::Announce { since: None };
-        }
     }
 
     /// Whether an event is the run's and nobody else's.
@@ -1041,7 +1033,7 @@ pub(crate) mod tests {
         perf.start();
         // A different figure on every line, so one in the wrong place shows.
         while let Some((at, ..)) = perf.progress() {
-            frames.gpu_ms = [236.4, 31.2, 221.8, 12.4, 301.5, 48.9, 97.3][at - 1];
+            frames.gpu_ms = [236.4, 31.2, 221.8, 12.4, 301.5, 48.9, 97.3, 178.6][at - 1];
             frames.frame(&mut perf, GROUND);
         }
         let mut report = perf.report.take().expect("a finished run has a report");
@@ -1071,7 +1063,8 @@ pub(crate) mod tests {
             Config::Neither => 3,
             Config::FullSize => 4,
             Config::Away => 5,
-            Config::Unchecked => 6,
+            Config::Redrawn => 6,
+            Config::Direct => 7,
         };
         for (i, config) in Config::ALL.into_iter().enumerate() {
             assert_eq!(place(config), i);
@@ -1371,7 +1364,6 @@ pub(crate) mod tests {
                 assert!(!perf.running(), "{why:?} did not stop it");
                 assert_eq!(perf.stopped, Some(why));
                 assert!(perf.report.is_none());
-                assert!(!perf.wants_unchecked());
                 assert_eq!(frames.frame(&mut perf, GROUND), Plan::SHIPPED);
             }
         }
@@ -1453,45 +1445,6 @@ pub(crate) mod tests {
         assert!(perf.input(Hand::Down(4)));
         assert!(!perf.input(Hand::Leaving));
         assert!(!perf.input(Hand::Down(5)));
-    }
-
-    #[test]
-    fn a_configuration_this_machine_cannot_draw_is_left_out() {
-        let mut perf = Perf::default();
-        let mut frames = Loop::new();
-        perf.start();
-        while perf.running() {
-            if perf.wants_unchecked() {
-                perf.leave_out();
-            }
-            frames.frame(&mut perf, GROUND);
-        }
-        let ran: Vec<Config> = perf
-            .report
-            .as_ref()
-            .unwrap()
-            .rows
-            .iter()
-            .map(|r| r.config)
-            .collect();
-        assert_eq!(ran, Config::ALL[..6]);
-        assert!(!frames.plans.contains(&Config::Unchecked.plan()));
-    }
-
-    #[test]
-    fn the_shader_is_asked_for_before_anything_is_drawn_with_it() {
-        let mut perf = Perf::default();
-        let mut frames = Loop::new();
-        perf.start();
-        let mut asked = 0;
-        while perf.running() {
-            let plan = frames.frame(&mut perf, GROUND);
-            if plan.canvas == Canvas::Unchecked {
-                assert!(asked > 0, "drawn with on the frame it was first wanted");
-            }
-            asked += usize::from(perf.wants_unchecked());
-        }
-        assert!(asked > 0);
     }
 
     #[test]
