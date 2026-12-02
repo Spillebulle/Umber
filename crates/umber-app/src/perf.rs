@@ -1302,6 +1302,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// What a driver does the first time it meets a configuration, building a
+    /// shader or a texture for it, is not what a frame of it costs.
+    #[test]
+    fn the_first_frames_of_a_configuration_are_not_counted() {
+        let mut perf = Perf::default();
+        let mut frames = Loop::new();
+        perf.start();
+        let mut slow = 0;
+        while perf.running() {
+            let settling = matches!(
+                perf.run.as_ref().unwrap().stage,
+                Stage::Settle { frames, .. } if frames < SETTLE_FRAMES
+            );
+            slow += usize::from(settling);
+            frames.gpu_ms = if settling { 90.0 } else { 10.0 };
+            frames.frame(&mut perf, GROUND);
+        }
+        assert!(slow >= Config::ALL.len() * 3);
+        for row in &perf.report.as_ref().unwrap().rows {
+            assert!(row.total.worst < 10.5, "{:?} {:?}", row.config, row.total);
+        }
+    }
+
     #[test]
     fn a_machine_too_slow_to_count_five_frames_still_ends() {
         let mut perf = Perf::default();
