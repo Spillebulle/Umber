@@ -68,6 +68,7 @@ struct Key {
     shown: u64,
     centre: [u32; 2],
     zoom: u32,
+    turn: u32,
     view: [u32; 4],
     ppp: u32,
 }
@@ -149,6 +150,7 @@ impl VectorView {
             shown: shown(stack),
             centre: [camera.center.x.to_bits(), camera.center.y.to_bits()],
             zoom: camera.zoom.to_bits(),
+            turn: camera.turn.degrees().to_bits(),
             view: [
                 view.min.x.to_bits(),
                 view.min.y.to_bits(),
@@ -275,16 +277,28 @@ pub fn screen_mapping(
     }
 }
 
-/// The canvas region `view` as a box of document pixels, `(low, high)`: the
-/// inverse of [`screen_mapping`] at two corners, which is enough because the
-/// camera neither rotates nor shears. For culling a point in the document
-/// before it is mapped at all.
-pub fn view_in_document(camera: &Camera, view: Rect, ppp: f32) -> (Vec2, Vec2) {
+/// What of the document the canvas region `view` shows, through
+/// [`screen_mapping`]'s own mapping: for asking whether a document point is on
+/// screen. While the view is upright that is asked without mapping it at all.
+pub fn view_in_document(camera: &Camera, view: Rect, ppp: f32) -> umber_core::Visible {
     let ppp = ppp.max(1e-3);
     let pivot = Vec2::new(view.center().x, view.center().y) * ppp;
-    let a = camera.screen_to_doc(Vec2::new(view.min.x, view.min.y) * ppp, pivot);
-    let b = camera.screen_to_doc(Vec2::new(view.max.x, view.max.y) * ppp, pivot);
-    (a.min(b), a.max(b))
+    camera.visible(
+        Vec2::new(view.min.x, view.min.y) * ppp,
+        Vec2::new(view.max.x, view.max.y) * ppp,
+        pivot,
+    )
+}
+
+/// The screen box round the document box `lo` to `hi`: round all four corners,
+/// because under a turn two opposite ones say nothing about the other two.
+pub fn box_on_screen(lo: Vec2, hi: Vec2, to_screen: impl Fn(Vec2) -> Pos2) -> Rect {
+    Rect::from_points(&corners(lo, hi).map(to_screen))
+}
+
+/// A document box's corners in order round it, clockwise from the top left.
+pub fn corners(lo: Vec2, hi: Vec2) -> [Vec2; 4] {
+    [lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]
 }
 
 /// What tracing one path did, for the caller to total.
@@ -323,7 +337,7 @@ fn trace_path(
     let Some((lo, hi)) = path.bounds() else {
         return traced;
     };
-    if !Rect::from_two_pos(to_screen(lo), to_screen(hi)).intersects(keep) {
+    if !box_on_screen(lo, hi, to_screen).intersects(keep) {
         return traced;
     }
     runs.begin(path.role);
@@ -630,6 +644,7 @@ mod tests {
         Camera {
             center: Vec2::new(200.0, 150.0),
             zoom: 1.0,
+            turn: umber_core::Turn::NONE,
         }
     }
 
@@ -793,6 +808,52 @@ mod tests {
         );
     }
 
+    /// A turn is a camera move, and what it moves is worked out from all four
+    /// corners of a path's box.
+    ///
+    /// The path is two sides of a right angle about its own box's middle, put so
+    /// that after half a right angle of turn the box's first and last corner are
+    /// both above the view and the corner the path turns at is inside it.
+    #[test]
+    fn a_turn_rebuilds_the_lines_and_culls_by_every_corner() {
+        let (mut s, at) = stack_with_a_cut();
+        let mut view = VectorView::default();
+        count(&mut view, &s, &camera());
+        let built = view.flattened();
+        let mut turned = camera();
+        turned.turn = umber_core::Turn::from_degrees(90.0);
+        let drawn = view.lines(doc(), &s, &turned, VIEW, 1.0);
+        let on_end = &drawn.points[drawn.lines[0].points.clone()];
+        assert_eq!(on_end[0].x, on_end[1].x, "a level line stood on its end");
+        assert_eq!(view.flattened(), built + 1, "a turn reused the old lines");
+
+        // Down the left and along the bottom of a box whose bottom left corner
+        // is the middle of the view. Turned by 135 degrees that corner is the
+        // only one in the view, and the top left and bottom right lie level with
+        // each other a long way off, as do the corners a two-point box reads.
+        let mid = camera().center;
+        let (lo, hi) = (mid - Vec2::new(0.0, 900.0), mid + Vec2::new(900.0, 0.0));
+        s.set_vector(
+            at,
+            record(vec![Path {
+                role: PathRole::Cut,
+                closed: false,
+                nodes: vec![Node::corner(lo), Node::corner(mid), Node::corner(hi)],
+                ink: None,
+            }]),
+        )
+        .expect("legal");
+        for degrees in [0.0, 45.0, -45.0, 135.0, -135.0, 20.0, 180.0] {
+            turned.turn = umber_core::Turn::from_degrees(degrees);
+            assert!(
+                count(&mut view, &s, &turned) > 0,
+                "lines meeting in the middle of the view were culled at {degrees}"
+            );
+        }
+        turned.center = mid + Vec2::new(-900.0, 900.0);
+        assert_eq!(count(&mut view, &s, &turned), 0);
+    }
+
     #[test]
     fn a_path_off_screen_is_culled_and_a_huge_one_is_clipped() {
         let mut s = LayerStack::new();
@@ -809,6 +870,7 @@ mod tests {
         let cam = Camera {
             center: Vec2::new(200.0, 150.0),
             zoom: Camera::MAX_ZOOM,
+            turn: umber_core::Turn::NONE,
         };
         let mut view = VectorView::default();
         assert_eq!(count(&mut view, &s, &cam), 0, "a path far away was drawn");
@@ -839,6 +901,7 @@ mod tests {
         Camera {
             center: Vec2::ZERO,
             zoom: 10.0,
+            turn: umber_core::Turn::NONE,
         }
     }
 
@@ -1016,6 +1079,7 @@ mod tests {
         let cam = Camera {
             center: Vec2::new(200.0, 150.0),
             zoom: Camera::MAX_ZOOM,
+            turn: umber_core::Turn::NONE,
         };
         let mut view = VectorView::default();
         let drawn = view.lines(doc(), &s, &cam, VIEW, 1.0);
@@ -1057,6 +1121,7 @@ mod tests {
         let cam = Camera {
             center: Vec2::new(200.0, 150.0),
             zoom: Camera::MAX_ZOOM,
+            turn: umber_core::Turn::NONE,
         };
         let mut view = VectorView::default();
         let drawn = view.lines(doc(), &s, &cam, VIEW, 1.0);

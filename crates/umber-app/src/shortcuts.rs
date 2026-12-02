@@ -77,6 +77,9 @@ pub enum Action {
     ActualSize,
     ZoomIn,
     ZoomOut,
+    RotateViewLeft,
+    RotateViewRight,
+    ResetRotation,
 }
 
 impl Action {
@@ -85,7 +88,7 @@ impl Action {
     /// Walking this rather than `defaults()` means an action with no binding
     /// still appears — shown as unbound — instead of silently vanishing from
     /// the list the moment someone forgets to bind it.
-    pub const ALL: [Action; 47] = [
+    pub const ALL: [Action; 50] = [
         Action::Save,
         Action::SaveAs,
         Action::Export,
@@ -138,6 +141,9 @@ impl Action {
         Action::ActualSize,
         Action::ZoomIn,
         Action::ZoomOut,
+        Action::RotateViewLeft,
+        Action::RotateViewRight,
+        Action::ResetRotation,
     ];
 
     /// Human-readable, British spelling, e.g. "Swap colours".
@@ -199,6 +205,9 @@ impl Action {
             Action::ActualSize => "Actual size",
             Action::ZoomIn => "Zoom in",
             Action::ZoomOut => "Zoom out",
+            Action::RotateViewLeft => "Rotate view left",
+            Action::RotateViewRight => "Rotate view right",
+            Action::ResetRotation => "Reset rotation",
         }
     }
 
@@ -251,7 +260,13 @@ impl Action {
             | Action::PickupDown
             | Action::PickupUp => "Brush",
             Action::SwapColours => "Colour",
-            Action::FitView | Action::ActualSize | Action::ZoomIn | Action::ZoomOut => "View",
+            Action::FitView
+            | Action::ActualSize
+            | Action::ZoomIn
+            | Action::ZoomOut
+            | Action::RotateViewLeft
+            | Action::RotateViewRight
+            | Action::ResetRotation => "View",
         }
     }
 
@@ -457,6 +472,16 @@ pub fn defaults() -> Vec<Binding> {
         // carries two.
         binding(Action::ZoomIn, KeyCode::Equal, true, true, false),
         binding(Action::ZoomOut, KeyCode::Minus, true, false, false),
+        // Krita's three, with the way back upright on the key between them.
+        binding(Action::RotateViewLeft, KeyCode::Digit4, false, false, false),
+        binding(
+            Action::RotateViewRight,
+            KeyCode::Digit6,
+            false,
+            false,
+            false,
+        ),
+        binding(Action::ResetRotation, KeyCode::Digit5, false, false, false),
     ]
 }
 
@@ -1045,6 +1070,26 @@ pub fn key_for_text(typed: &str) -> Option<KeyCode> {
 /// layout puts where US has `=`.
 pub fn typed_key(physical: KeyCode, typed: Option<&str>) -> KeyCode {
     typed.and_then(key_for_text).unwrap_or(physical)
+}
+
+/// [`typed_key`], with a digit given back its position where the character it
+/// prints is bound to nothing.
+///
+/// A French keyboard prints `'` and `-` on the keys a hand calls 4 and 6, so
+/// those two folded onto punctuation and a command bound to either digit could
+/// not be reached. The punctuation is still asked first, because Ctrl and that
+/// same `-` is how such a keyboard zooms out. Digits alone, because they are
+/// the keys every layout agrees on the place of, whatever it prints on them.
+pub fn dispatch_key(
+    physical: KeyCode,
+    typed: Option<&str>,
+    bound: impl Fn(KeyCode) -> bool,
+) -> KeyCode {
+    let folded = typed_key(physical, typed);
+    if folded != physical && key_id(physical).starts_with("Digit") && !bound(folded) {
+        return physical;
+    }
+    folded
 }
 
 /// Stable identifier for the preferences file, e.g. "KeyZ", "BracketLeft".
@@ -1853,6 +1898,9 @@ mod tests {
                 Action::ActualSize => 44,
                 Action::ZoomIn => 45,
                 Action::ZoomOut => 46,
+                Action::RotateViewLeft => 47,
+                Action::RotateViewRight => 48,
+                Action::ResetRotation => 49,
             };
             assert!(!seen[cell], "{action:?} is listed twice");
             seen[cell] = true;
@@ -1900,6 +1948,23 @@ mod tests {
         assert_eq!(Action::PathTool.id(), "PathTool");
         assert_eq!(Action::PathTool.label(), "Path tool");
         assert_eq!(Action::PathTool.category(), "Tools");
+    }
+
+    /// Krita's keys, each held by one command and by no other: a second binding
+    /// on one of them would make `resolve` answer whichever came first. The ids
+    /// are what a keymap file holds, so they are pinned as text.
+    #[test]
+    fn the_rotation_keys_are_kritas_and_are_free() {
+        for (key, action, id) in [
+            (KeyCode::Digit4, Action::RotateViewLeft, "RotateViewLeft"),
+            (KeyCode::Digit5, Action::ResetRotation, "ResetRotation"),
+            (KeyCode::Digit6, Action::RotateViewRight, "RotateViewRight"),
+        ] {
+            assert_eq!(hit(key, NONE), Some(action));
+            assert_eq!(action.id(), id);
+            let holders = defaults().iter().filter(|b| b.key == key).count();
+            assert_eq!(holders, 1, "{key:?} is bound {holders} times");
+        }
     }
 
     #[test]
@@ -2024,6 +2089,27 @@ mod tests {
             hit(typed_key(KeyCode::Equal, Some("+")), CTRL | SHIFT),
             Some(Action::ZoomIn)
         );
+    }
+
+    #[test]
+    fn a_digit_that_prints_punctuation_is_still_a_digit() {
+        // A French board: 4 prints `'`, 5 prints `(` and 6 prints `-`.
+        let press = |key, typed, mods| {
+            let bound = |key| hit(key, mods).is_some();
+            hit(dispatch_key(key, Some(typed), bound), mods)
+        };
+        let left = press(KeyCode::Digit4, "'", NONE);
+        let reset = press(KeyCode::Digit5, "(", NONE);
+        let right = press(KeyCode::Digit6, "-", NONE);
+        assert_eq!(left, Some(Action::RotateViewLeft));
+        assert_eq!(reset, Some(Action::ResetRotation));
+        assert_eq!(right, Some(Action::RotateViewRight));
+        // And the key with a minus on it still zooms out.
+        let out = press(KeyCode::Digit6, "-", CTRL);
+        assert_eq!(out, Some(Action::ZoomOut));
+        // A key that is not a digit is what it prints and nothing else.
+        let slash = dispatch_key(KeyCode::Slash, Some("-"), |_| false);
+        assert_eq!(slash, KeyCode::Minus);
     }
 
     #[test]

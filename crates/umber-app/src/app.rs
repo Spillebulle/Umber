@@ -73,6 +73,10 @@ enum Aimed {
 /// composes with the wheel and the pinch instead of snapping away from them.
 const ZOOM_KEY_STEP: f32 = 1.25;
 
+/// What one press of a rotate key turns the view by, in degrees. Krita's, and a
+/// whole number of them makes every right angle.
+const TURN_STEP: f32 = 15.0;
+
 /// Screen points the canvas moves for one notch of the wheel.
 ///
 /// Points rather than pixels, so a scroll covers the same amount of the screen
@@ -402,7 +406,11 @@ pub struct UmberApp {
     /// On the application rather than in `Editor` for the reason `put_down_at`
     /// is: it is the pointer's state in physical pixels, and nothing about it
     /// survives the release.
-    picked_at: Option<Vec2>,
+    ///
+    /// The view is in it as well as the pointer, because a key that turns or
+    /// zooms the canvas puts another colour under a pointer held still, and a
+    /// loupe still showing the old one would promise what a click does not take.
+    picked_at: Option<(Vec2, umber_core::Camera, Vec2)>,
     /// Whether a transform-tool press on a vector layer has already said so.
     ///
     /// See [`LiftNotice`]. On the application for the reason `picked_at` is:
@@ -3626,6 +3634,9 @@ impl UmberApp {
             Action::ActualSize => self.editor.camera.zoom = 1.0,
             Action::ZoomIn => self.editor.zoom_by(ZOOM_KEY_STEP),
             Action::ZoomOut => self.editor.zoom_by(1.0 / ZOOM_KEY_STEP),
+            Action::RotateViewLeft => self.editor.turn_by(-TURN_STEP),
+            Action::RotateViewRight => self.editor.turn_by(TURN_STEP),
+            Action::ResetRotation => self.editor.reset_turn(),
         }
         true
     }
@@ -3816,10 +3827,10 @@ impl UmberApp {
             Aimed::Hovering => false,
             Aimed::Dragging => true,
         };
-        if self.picked_at == Some(self.editor.cursor) {
+        if self.picked_at == Some(self.pick_view()) {
             return;
         }
-        self.picked_at = Some(self.editor.cursor);
+        self.picked_at = Some(self.pick_view());
         self.take_sample(keep);
     }
 
@@ -3889,8 +3900,14 @@ impl UmberApp {
     /// a second route to a colour, because both ends come back through
     /// `Color::from_srgb_u8` here.
     fn pick_now(&mut self) {
-        self.picked_at = Some(self.editor.cursor);
+        self.picked_at = Some(self.pick_view());
         self.take_sample(true);
+    }
+
+    /// Everything that decides which pixel is under the pointer.
+    fn pick_view(&self) -> (Vec2, umber_core::Camera, Vec2) {
+        let ed = &self.editor;
+        (ed.cursor, ed.camera, ed.canvas_pivot)
     }
 
     /// One read under the cursor: the loupe's picture, and — where `keep` — the
@@ -3969,6 +3986,7 @@ impl UmberApp {
             _ => syspick::sample(x, y),
         };
         loupe::Loupe {
+            turn: umber_core::Turn::NONE,
             at: self.editor.cursor,
             // The desktop hands over sRGB bytes and the engine is linear
             // throughout, so this goes through the one door the clipboard and
@@ -4018,6 +4036,7 @@ impl UmberApp {
         );
         if last.0 < 0 || last.1 < 0 || first.0 >= size.x as i32 || first.1 >= size.y as i32 {
             return Some(loupe::Loupe {
+                turn: self.editor.camera.turn,
                 at: self.editor.cursor,
                 taken: None,
                 patch: None,
@@ -4044,6 +4063,7 @@ impl UmberApp {
         )?;
         let middle = patch.middle();
         Some(loupe::Loupe {
+            turn: self.editor.camera.turn,
             at: self.editor.cursor,
             // Transparent means there is nothing to pick; taking it would
             // silently set the brush to black. So would a point outside the
@@ -4599,32 +4619,6 @@ impl UmberApp {
                 });
             }
         }
-    }
-
-    /// Two-finger pinch: pan by the midpoint delta, zoom by the spread ratio.
-    fn update_pinch(&mut self) {
-        // The pivot, not the viewport size. `zoom_at` keeps the document point
-        // under the anchor pinned, and it can only do that against the same
-        // pivot the composite pass is given — the centre of the canvas region.
-        // Handing it the window size instead made a pinch drag the canvas away
-        // from the fingers doing it.
-        let pivot = self.editor.canvas_pivot;
-        let pts: Vec<Vec2> = self.editor.touches.values().copied().collect();
-        if pts.len() != 2 {
-            self.editor.pinch = None;
-            return;
-        }
-        let mid = (pts[0] + pts[1]) * 0.5;
-        let dist = (pts[0] - pts[1]).length();
-
-        if let Some((prev_dist, prev_mid)) = self.editor.pinch {
-            self.editor.camera.pan_by_screen(mid - prev_mid);
-            if prev_dist > 1.0 && dist > 1.0 {
-                let factor = dist / prev_dist;
-                self.editor.camera.zoom_at(mid, factor, pivot);
-            }
-        }
-        self.editor.pinch = Some((dist, mid));
     }
 
     fn render(&mut self) {
@@ -5450,6 +5444,15 @@ impl UmberApp {
         if actions.zoom_out {
             self.editor.zoom_by(1.0 / ZOOM_KEY_STEP);
         }
+        if actions.turn_left {
+            self.editor.turn_by(-TURN_STEP);
+        }
+        if actions.turn_right {
+            self.editor.turn_by(TURN_STEP);
+        }
+        if actions.reset_turn {
+            self.editor.reset_turn();
+        }
         if let Some(index) = actions.pick_tab {
             self.switch_document(index);
         }
@@ -6211,6 +6214,10 @@ impl UmberApp {
                 self.editor.zoom_anchor = pos;
                 self.editor.interaction = Interaction::Zooming;
             }
+            gesture::Press::Rotate => {
+                self.editor.turn_grip = umber_core::viewturn::Grip::default();
+                self.editor.interaction = Interaction::Rotating;
+            }
             gesture::Press::Paint => {
                 let point = self.editor.sample(pos, reported);
                 self.start_stroke(point);
@@ -6293,6 +6300,17 @@ impl UmberApp {
                 let factor = umber_core::Camera::zoom_drag_factor(delta);
                 let anchor = self.editor.zoom_anchor;
                 self.editor.camera.zoom_at(anchor, factor, pivot);
+            }
+            Interaction::Rotating => {
+                let from = self.editor.last_cursor;
+                umber_core::viewturn::turn_by_drag(
+                    &mut self.editor.turn_grip,
+                    &mut self.editor.camera,
+                    from,
+                    pos,
+                    pivot,
+                    self.editor.pixels_per_point,
+                );
             }
             // Nothing is held, so two things live here, and they are mutually
             // exclusive by construction: the Alt-held resize needs Alt down and
@@ -6433,6 +6451,7 @@ impl UmberApp {
             Interaction::Idle
             | Interaction::Panning
             | Interaction::Zooming
+            | Interaction::Rotating
             | Interaction::Picking => self.editor.interaction = Interaction::Idle,
         }
     }
@@ -6672,8 +6691,12 @@ impl UmberApp {
                     winit::keyboard::Key::Character(text) => Some(text.as_str()),
                     _ => None,
                 };
+                let bound = |key| shortcuts::resolve(&self.bindings, key, self.modifiers).is_some();
                 if let PhysicalKey::Code(code) = event.physical_key
-                    && self.handle_keys(shortcuts::typed_key(code, typed), event.state.is_pressed())
+                    && self.handle_keys(
+                        shortcuts::dispatch_key(code, typed, bound),
+                        event.state.is_pressed(),
+                    )
                     && let Some(g) = self.gfx.as_ref()
                 {
                     g.window.request_redraw();
@@ -6715,6 +6738,7 @@ impl UmberApp {
                                 ui_owns: ui_has_pointer,
                                 alt: self.modifiers.alt_key(),
                                 space: self.editor.space_down && !pan_button,
+                                shift: self.modifiers.shift_key(),
                                 pan_button,
                                 // A button, not a contact — which is the whole
                                 // of how Alt keeps meaning the eyedropper here.
@@ -6863,6 +6887,7 @@ impl UmberApp {
                                 // to consult neither.
                                 alt: self.modifiers.alt_key(),
                                 space: self.editor.space_down,
+                                shift: self.modifiers.shift_key(),
                                 // No buttons on the glass.
                                 pan_button: false,
                                 contact: true,
@@ -6909,7 +6934,7 @@ impl UmberApp {
                         // set, it would go on panning off the second finger's
                         // every move.
                         self.editor.interaction = Interaction::Idle;
-                        self.update_pinch();
+                        self.editor.pinched();
                     }
                     gesture::Contact::Hover => {
                         // A pen in range and off the glass. It is not a contact
@@ -6962,7 +6987,7 @@ impl UmberApp {
                     }
                     gesture::Contact::Pinching => {
                         self.editor.touches.insert(touch.id, pos);
-                        self.update_pinch();
+                        self.editor.pinched();
                     }
                     gesture::Contact::Release => {
                         self.editor.touches.remove(&touch.id);

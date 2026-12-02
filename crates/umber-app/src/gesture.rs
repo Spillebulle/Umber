@@ -55,6 +55,10 @@ pub struct Pointer {
     pub alt: bool,
     /// Space is held — the temporary pan modifier.
     pub space: bool,
+    /// Shift is held, which makes the pan modifier turn the view instead. It is
+    /// read for nothing else here: what Shift adds to a tool's own gesture is
+    /// that gesture's.
+    pub shift: bool,
     /// The middle button, which only a mouse has.
     pub pan_button: bool,
     /// This press is a contact on the glass rather than a button going down: a
@@ -78,6 +82,8 @@ pub enum Press {
     Pan,
     /// Zoom about where the press landed.
     Zoom,
+    /// Turn the view about its own middle.
+    Rotate,
     Paint,
     Select,
     Transform,
@@ -97,10 +103,11 @@ impl Press {
     /// written out where it is used, which is exactly what a variant added
     /// later does not appear in — a test walking a hand-written array is a
     /// test that silently stops covering the thing it names.
-    pub const ALL: [Press; 9] = [
+    pub const ALL: [Press; 10] = [
         Press::Ignored,
         Press::Pan,
         Press::Zoom,
+        Press::Rotate,
         Press::Paint,
         Press::Select,
         Press::Transform,
@@ -116,6 +123,7 @@ impl Press {
             Self::Ignored => "interface",
             Self::Pan => "pan",
             Self::Zoom => "zoom",
+            Self::Rotate => "rotate",
             Self::Paint => "paint",
             Self::Select => "select",
             Self::Transform => "transform",
@@ -134,7 +142,10 @@ impl Press {
 /// 1. **The pan overrides come first, before the interface is even consulted.**
 ///    A middle-drag or a space-drag pans whatever it started over — muscle
 ///    memory should not depend on where the panels happen to be, and that is
-///    what the mouse path has always done.
+///    what the mouse path has always done. Space with Shift turns the view
+///    instead of moving it, which is where Krita and Clip Studio put it, and
+///    it is the same override by the same rule. The middle button is a pan
+///    whatever is held.
 /// 2. **Then the interface.** A press on a panel, a menu or a scrollbar is not
 ///    the canvas's.
 /// 3. **Then the brush-size drag, but only for a contact.** This is the one
@@ -156,8 +167,11 @@ impl Press {
 /// 4. **Then Alt**, which is the eyedropper in every paint application.
 /// 5. **Then the tool.**
 pub fn press(p: Pointer) -> Press {
-    if p.pan_button || p.space {
+    if p.pan_button {
         return Press::Pan;
+    }
+    if p.space {
+        return if p.shift { Press::Rotate } else { Press::Pan };
     }
     if p.ui_owns {
         return Press::Ignored;
@@ -259,6 +273,7 @@ pub fn supersedes_stroke(decision: Press) -> bool {
         Press::Paint
         | Press::Pan
         | Press::Zoom
+        | Press::Rotate
         | Press::Select
         | Press::Transform
         | Press::Eyedropper
@@ -338,6 +353,7 @@ mod tests {
             ui_owns: false,
             alt: false,
             space: false,
+            shift: false,
             pan_button: false,
             contact: false,
             resizing: false,
@@ -593,6 +609,42 @@ mod tests {
         }
     }
 
+    /// Space with Shift turns the view, for every tool and for a pen and a mouse
+    /// alike, over a panel as well as over the canvas: it is the pan override
+    /// with a key added. Shift alone is every tool's own, and the middle button
+    /// goes on being a pan.
+    #[test]
+    fn space_with_shift_turns_the_view_whatever_is_in_hand() {
+        for tool in TOOLS {
+            for start in [mouse(tool), pen(tool)] {
+                for ui_owns in [false, true] {
+                    let turning = Pointer {
+                        space: true,
+                        shift: true,
+                        ui_owns,
+                        ..start
+                    };
+                    assert_eq!(press(turning), Press::Rotate, "{tool:?}");
+                    let panning = Pointer {
+                        shift: false,
+                        ..turning
+                    };
+                    assert_eq!(press(panning), Press::Pan, "{tool:?}");
+                }
+                let shift = Pointer {
+                    shift: true,
+                    ..start
+                };
+                assert_eq!(press(shift), press(start), "Shift alone, {tool:?}");
+                let middle = Pointer {
+                    pan_button: true,
+                    ..shift
+                };
+                assert_eq!(press(middle), Press::Pan, "the middle button, {tool:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_pan_override_beats_the_interface_and_the_interface_beats_the_tool() {
         // A middle-drag begun over a panel still pans, which is what the mouse
@@ -651,7 +703,7 @@ mod tests {
         // because a fixed-size array with the right number of elements in it
         // compiles whatever those elements are. That is the whole of what the
         // two claim between them.
-        assert_eq!(Press::ALL.len(), 9, "a variant is missing from Press::ALL");
+        assert_eq!(Press::ALL.len(), 10, "a variant is missing from Press::ALL");
         for decision in Press::ALL {
             let superseded = supersedes_stroke(decision);
             match decision {
@@ -660,6 +712,7 @@ mod tests {
                 Press::Ignored => assert!(!superseded, "a press on a panel ended a stroke"),
                 Press::Pan
                 | Press::Zoom
+                | Press::Rotate
                 | Press::Paint
                 | Press::Select
                 | Press::Transform
@@ -680,12 +733,13 @@ mod tests {
                 Press::Ignored => Press::ALL[0],
                 Press::Pan => Press::ALL[1],
                 Press::Zoom => Press::ALL[2],
-                Press::Paint => Press::ALL[3],
-                Press::Select => Press::ALL[4],
-                Press::Transform => Press::ALL[5],
-                Press::Eyedropper => Press::ALL[6],
-                Press::ResizeBrush => Press::ALL[7],
-                Press::Path => Press::ALL[8],
+                Press::Rotate => Press::ALL[3],
+                Press::Paint => Press::ALL[4],
+                Press::Select => Press::ALL[5],
+                Press::Transform => Press::ALL[6],
+                Press::Eyedropper => Press::ALL[7],
+                Press::ResizeBrush => Press::ALL[8],
+                Press::Path => Press::ALL[9],
             };
             assert_eq!(
                 *decision, expected,

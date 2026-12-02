@@ -14,8 +14,9 @@ use std::time::Instant;
 use umber_core::{
     BlendMode, Brush, BrushMode, BrushPreset, Camera, Clip, Color, Document, EditTarget, Handle,
     Harmony, History, Hsv, InputPoint, LayerStack, Selection, SelectionDraft, SelectionMode,
-    SelectionOp, StrokeBuilder, TipMask, Transform,
+    SelectionOp, StrokeBuilder, TipMask, Transform, Turn,
     input::{PressureModel, PressureSource},
+    viewturn::{Grip, Pinch},
 };
 use umber_render::{LayerDraw, LayerEffects, StrokeStyle};
 
@@ -43,6 +44,8 @@ pub enum Interaction {
     Selecting,
     Panning,
     Zooming,
+    /// The view is being turned about its middle, by a drag.
+    Rotating,
     /// A colour is being taken, and the pointer is still down.
     ///
     /// It exists so that the eyedropper is a *drag* rather than a click, which
@@ -73,15 +76,18 @@ impl Interaction {
     /// readback on every frame of a gesture that had cost nothing.
     ///
     /// An exhaustive `match` and not a `matches!`, which is CLAUDE.md's
-    /// standing rule: this answers `false` by *decision* for four
-    /// interactions, and a `matches!` would answer it by accident for a fifth
+    /// standing rule: this answers `false` by *decision* for six
+    /// interactions, and a `matches!` would answer it by accident for a seventh
     /// nobody had thought about.
     pub fn allows_aim(self) -> bool {
         match self {
             Self::Idle | Self::Picking => true,
-            Self::Drawing | Self::Selecting | Self::Panning | Self::Zooming | Self::Pathing => {
-                false
-            }
+            Self::Drawing
+            | Self::Selecting
+            | Self::Panning
+            | Self::Zooming
+            | Self::Rotating
+            | Self::Pathing => false,
         }
     }
 }
@@ -424,13 +430,17 @@ pub const PATH_NOT_KEPT_TITLE: &str = "The path being drawn was not kept";
 /// How close a press must be to a node or a line, in screen points.
 const PATH_HIT_POINTS: f32 = 8.0;
 
-/// Whether no more than `cap` of `nodes` lie inside `lo..=hi`, stopping as
-/// soon as the answer is known either way: past the cap, or with too few
-/// nodes left to reach it.
-fn nodes_in_view_within(nodes: &[umber_core::Node], lo: Vec2, hi: Vec2, cap: usize) -> bool {
+/// Whether no more than `cap` of `nodes` are `in_view`, stopping as soon as the
+/// answer is known either way: past the cap, or with too few nodes left to
+/// reach it.
+fn nodes_in_view_within(
+    nodes: &[umber_core::Node],
+    in_view: impl Fn(Vec2) -> bool,
+    cap: usize,
+) -> bool {
     let mut inside = 0;
     for (i, node) in nodes.iter().enumerate() {
-        if node.at.cmpge(lo).all() && node.at.cmple(hi).all() {
+        if in_view(node.at) {
             inside += 1;
             if inside > cap {
                 return false;
@@ -454,6 +464,7 @@ struct NodesShownKey {
     path: usize,
     center: Vec2,
     zoom: f32,
+    turn: Turn,
     pivot: Vec2,
     size: Vec2,
 }
@@ -1530,8 +1541,11 @@ pub struct Editor {
     pub touches: HashMap<u64, Vec2>,
     /// The touch that owns the current stroke.
     pub drawing_touch: Option<u64>,
-    /// Pinch state: distance and midpoint at the previous sample.
-    pub pinch: Option<(f32, Vec2)>,
+    /// The two-finger gesture in progress: pan, zoom and twist.
+    pub pinch: Option<Pinch>,
+    /// What a drag turning the view has hold of. Begun afresh by the press and
+    /// read only while `Interaction::Rotating`.
+    pub turn_grip: Grip,
 
     start: Instant,
     last_sample_time: f64,
@@ -1545,6 +1559,7 @@ impl Default for Editor {
             camera: Camera {
                 center: doc.size_vec2() * 0.5,
                 zoom: 1.0,
+                turn: umber_core::Turn::NONE,
             },
             brush: Brush::default(),
             color: Color::from_srgb_u8(20, 20, 24, 255),
@@ -1621,6 +1636,7 @@ impl Default for Editor {
             touches: HashMap::new(),
             drawing_touch: None,
             pinch: None,
+            turn_grip: Grip::default(),
             start: Instant::now(),
             last_sample_time: 0.0,
         }
@@ -2417,6 +2433,7 @@ impl Editor {
             path: pick.path,
             center: self.camera.center,
             zoom: self.camera.zoom,
+            turn: self.camera.turn,
             pivot: self.canvas_pivot,
             size: self.canvas_size,
         };
@@ -2425,14 +2442,11 @@ impl Editor {
         {
             return shown;
         }
-        // The canvas region, recorded each frame in physical pixels, taken into
-        // the document. The camera neither rotates nor shears, so two corners
-        // say it all.
+        // The canvas region, recorded each frame in physical pixels.
         let half = self.canvas_size * 0.5;
-        let a = self.screen_to_doc(self.canvas_pivot - half);
-        let b = self.screen_to_doc(self.canvas_pivot + half);
-        let (lo, hi) = (a.min(b), a.max(b));
-        let shown = nodes_in_view_within(&path.nodes, lo, hi, cap);
+        let pivot = self.canvas_pivot;
+        let seen = self.camera.visible(pivot - half, pivot + half, pivot);
+        let shown = nodes_in_view_within(&path.nodes, |at| seen.contains(at), cap);
         self.path_nodes_seen.set(Some((key, shown)));
         shown
     }
@@ -2737,6 +2751,7 @@ impl Editor {
             | Interaction::Selecting
             | Interaction::Panning
             | Interaction::Zooming
+            | Interaction::Rotating
             | Interaction::Picking => {}
         }
     }
@@ -3004,6 +3019,75 @@ impl Editor {
     pub fn zoom_by(&mut self, factor: f32) {
         let pivot = self.canvas_pivot;
         self.camera.zoom_at(pivot, factor, pivot);
+    }
+
+    /// Is something being made on the page this moment, so that turning it
+    /// would drag the mark across the picture?
+    ///
+    /// A stroke joins one sample to the next with a straight line, so a page
+    /// turned between two of them puts a line across it. The rotation commands
+    /// ask because they are bare digits, under the hand that is not drawing.
+    fn marking_the_page(&self) -> bool {
+        let floating = self.float.as_ref().is_some_and(|f| f.drag.is_some());
+        floating
+            || match self.interaction {
+                Interaction::Drawing | Interaction::Selecting | Interaction::Pathing => true,
+                Interaction::Idle
+                | Interaction::Panning
+                | Interaction::Zooming
+                | Interaction::Rotating
+                | Interaction::Picking => false,
+            }
+    }
+
+    /// Turn the view by `degrees` about the centre of the canvas region, which
+    /// is [`Editor::zoom_by`]'s argument over again: a key has no pointer.
+    pub fn turn_by(&mut self, degrees: f32) {
+        if self.marking_the_page() {
+            return;
+        }
+        let pivot = self.canvas_pivot;
+        self.camera.rotate_at(pivot, degrees, pivot);
+    }
+
+    /// Set the view upright, leaving what is in the middle of it there.
+    pub fn reset_turn(&mut self) {
+        if self.marking_the_page() {
+            return;
+        }
+        let pivot = self.canvas_pivot;
+        self.camera.turn_to(pivot, Turn::NONE, pivot);
+    }
+
+    /// Whether a hand is turning the view right now, which is when the angle is
+    /// shown over the canvas. A pinch that is only a pinch is not.
+    pub fn turning_view(&self) -> bool {
+        self.interaction == Interaction::Rotating
+            || self.pinch.is_some_and(|pinch| pinch.twisting())
+    }
+
+    /// The fingers on the glass have moved, landed or lifted.
+    ///
+    /// Two of them are the gesture; any other number is none, and a pair that
+    /// forms again starts afresh rather than leaping from where the last one
+    /// was. The pivot is the canvas region's middle and never the window's,
+    /// because it has to be the one the composite pass is given or the canvas
+    /// slides from under the fingers.
+    pub fn pinched(&mut self) {
+        // In the order of their ids, which is arbitrary and *the same* every
+        // time. A map promises no order, and two fingers swapped over in the
+        // middle of a gesture is half a turn. It happens to keep one while
+        // nothing is added to it, so no test fails without this line.
+        let mut down: Vec<(u64, Vec2)> = self.touches.iter().map(|(id, at)| (*id, *at)).collect();
+        down.sort_unstable_by_key(|(id, _)| *id);
+        let &[(_, a), (_, b)] = down.as_slice() else {
+            self.pinch = None;
+            return;
+        };
+        match &mut self.pinch {
+            Some(pinch) => pinch.moved(a, b, &mut self.camera, self.canvas_pivot),
+            None => self.pinch = Some(Pinch::new(a, b, self.pixels_per_point)),
+        }
     }
 
     // --- documents -------------------------------------------------------
@@ -4243,6 +4327,9 @@ impl Editor {
     pub fn aiming_pick(&self, around: Surroundings) -> bool {
         self.ui.tool == Tool::Eyedropper
             && self.interaction.allows_aim()
+            // Two fingers on the glass are not an interaction, and the cursor
+            // is wherever the first of them landed.
+            && self.pinch.is_none()
             && !around.over_area
             && around.focused
             && self.pointer_over_canvas(self.cursor)
@@ -4539,10 +4626,21 @@ mod tests {
             Interaction::Pathing,
             Interaction::Panning,
             Interaction::Zooming,
+            Interaction::Rotating,
         ] {
             ed.interaction = busy;
             assert!(!ed.aiming_pick(clear()), "{busy:?} is another gesture");
         }
+        // Two fingers carrying the canvas about are one too, with nothing in
+        // `interaction` to say so.
+        ed.interaction = Interaction::Idle;
+        ed.touches.insert(1, Vec2::new(400.0, 400.0));
+        ed.touches.insert(2, Vec2::new(600.0, 400.0));
+        ed.pinched();
+        assert!(!ed.aiming_pick(clear()), "a pinch is another gesture");
+        ed.touches.clear();
+        ed.pinched();
+        assert!(ed.aiming_pick(clear()));
     }
 
     #[test]
@@ -6820,36 +6918,28 @@ mod tests {
     #[test]
     fn the_node_count_stops_as_soon_as_it_knows() {
         let at = |x: f32| umber_core::Node::corner(Vec2::new(x, 0.0));
-        let (lo, hi) = (Vec2::new(0.0, -1.0), Vec2::new(10.0, 1.0));
+        let seen = |at: Vec2| (0.0..=10.0).contains(&at.x);
         // Three inside, cap two: false.
-        assert!(!nodes_in_view_within(
-            &[at(1.0), at(2.0), at(3.0)],
-            lo,
-            hi,
-            2
-        ));
+        assert!(!nodes_in_view_within(&[at(1.0), at(2.0), at(3.0)], seen, 2));
         // Exactly the cap inside, wherever they fall among the rest.
         assert!(nodes_in_view_within(
             &[at(50.0), at(1.0), at(2.0), at(60.0)],
-            lo,
-            hi,
+            seen,
             2
         ));
         assert!(nodes_in_view_within(
             &[at(1.0), at(50.0), at(60.0), at(2.0)],
-            lo,
-            hi,
+            seen,
             2
         ));
         // The last node is the one over.
         assert!(!nodes_in_view_within(
             &[at(1.0), at(50.0), at(2.0), at(3.0)],
-            lo,
-            hi,
+            seen,
             2
         ));
-        assert!(nodes_in_view_within(&[], lo, hi, 0));
-        assert!(!nodes_in_view_within(&[at(1.0)], lo, hi, 0));
+        assert!(nodes_in_view_within(&[], seen, 0));
+        assert!(!nodes_in_view_within(&[at(1.0)], seen, 0));
     }
 
     /// The cache answers for the view it was taken in, never another: panning
@@ -6867,6 +6957,129 @@ mod tests {
         assert!(ed.path_nodes_shown());
         ed.camera.center = Vec2::new(1500.0, 10.0);
         assert!(!ed.path_nodes_shown());
+    }
+
+    /// A turn alone moves what is in view, so the cached answer may not outlive
+    /// it. The line runs across a view far wider than it is tall; stood on end,
+    /// less of it shows than the cap.
+    #[test]
+    fn the_cached_node_count_follows_a_turn() {
+        let mut ed = with_paths(vec![long_line(6000)]);
+        ed.path_tool.mode = crate::pathtool::PathMode::Edit;
+        ed.canvas_size = Vec2::new(2400.0, 1200.0);
+        ed.camera.zoom = 1.0;
+        ed.camera.center = Vec2::new(3000.0, 10.0);
+        path_tap(&mut ed, Vec2::new(3000.5, 10.0));
+        assert!(!ed.path_nodes_shown(), "2400 of them across the view");
+        ed.turn_by(90.0);
+        assert!(ed.path_nodes_shown(), "1200 of them down it");
+        // At a slant the box round the view in the document holds more than the
+        // cap, and the view itself does not.
+        ed.turn_by(-45.0);
+        assert!(ed.path_nodes_shown(), "about 1700 across it at a slant");
+        ed.reset_turn();
+        assert!(!ed.path_nodes_shown());
+    }
+
+    /// Two fingers through the map they live in, the way events arrive: one
+    /// finger at a time.
+    fn two_fingers(ed: &mut Editor, ids: (u64, u64), at: [(Vec2, Vec2); 2]) {
+        ed.touches.insert(ids.0, at[0].0);
+        ed.touches.insert(ids.1, at[0].1);
+        ed.pinched();
+        for step in 1..=40 {
+            let t = step as f32 / 40.0;
+            ed.touches.insert(ids.0, at[0].0.lerp(at[1].0, t));
+            ed.pinched();
+            ed.touches.insert(ids.1, at[0].1.lerp(at[1].1, t));
+            ed.pinched();
+        }
+    }
+
+    /// **Two fingers pan, zoom and turn together, and what was between them
+    /// stays there.** With the newer finger's id the lower and then the higher,
+    /// since either may be the one that comes first.
+    #[test]
+    fn two_fingers_carry_the_canvas_with_them() {
+        for ids in [(7, 2), (2, 7)] {
+            let mut ed = windowed();
+            let pivot = ed.canvas_pivot;
+            let before = ed.camera;
+            let (a, b) = (Vec2::new(200.0, 300.0), Vec2::new(400.0, 300.0));
+            let held = ed.screen_to_doc((a + b) * 0.5);
+            // Out to half as far again, round by thirty degrees, and moved.
+            let mid = Vec2::new(340.0, 280.0);
+            let arm = Vec2::from_angle(30f32.to_radians()) * 150.0;
+            two_fingers(&mut ed, ids, [(a, b), (mid - arm, mid + arm)]);
+            let turned = ed.camera.turn.degrees();
+            let want = 30.0 - umber_core::viewturn::DEAD_ANGLE;
+            assert!(turned > want - 0.1 && turned < want + 5.1, "{turned}");
+            assert!((ed.camera.zoom / before.zoom - 1.5).abs() < 0.01);
+            let now = ed.camera.doc_to_screen(held, pivot);
+            assert!((now - mid).length() < 1.0, "{now:?} against {mid:?}");
+            assert!(ed.turning_view());
+        }
+    }
+
+    /// A third finger stops the gesture, and the pair that is left begins a new
+    /// one rather than leaping from where the last pair was.
+    #[test]
+    fn a_third_finger_ends_the_gesture_and_a_new_pair_begins_one() {
+        let mut ed = windowed();
+        let (a, b) = (Vec2::new(200.0, 300.0), Vec2::new(400.0, 300.0));
+        two_fingers(&mut ed, (1, 2), [(a, b), (a, b)]);
+        let before = ed.camera;
+        ed.touches.insert(3, Vec2::new(600.0, 90.0));
+        ed.pinched();
+        assert!(ed.pinch.is_none());
+        ed.touches.remove(&1);
+        ed.pinched();
+        let place = |c: Camera| (c.center, c.zoom, c.turn);
+        assert_eq!(
+            place(ed.camera),
+            place(before),
+            "the new pair had not moved"
+        );
+        assert!(!ed.turning_view());
+    }
+
+    /// A key turns about the middle of the canvas region and comes back exactly.
+    #[test]
+    fn the_rotate_commands_keep_the_middle_of_the_view() {
+        let mut ed = windowed();
+        let pivot = ed.canvas_pivot;
+        let middle = ed.screen_to_doc(pivot);
+        ed.turn_by(15.0);
+        ed.turn_by(15.0);
+        assert_eq!(ed.camera.turn.degrees(), 30.0);
+        assert!((ed.screen_to_doc(pivot) - middle).length() < 1e-3);
+        ed.reset_turn();
+        assert!(ed.camera.turn.is_none());
+        assert!((ed.screen_to_doc(pivot) - middle).length() < 1e-3);
+        assert!(!ed.turning_view(), "a key is not a hand");
+    }
+
+    /// The keys are bare digits under the other hand, and a page turned between
+    /// two samples of a stroke is a straight line across the picture.
+    #[test]
+    fn a_rotate_key_does_nothing_while_a_mark_is_being_made() {
+        let mut ed = windowed();
+        for (held, turns) in [
+            (Interaction::Drawing, false),
+            (Interaction::Selecting, false),
+            (Interaction::Pathing, false),
+            (Interaction::Panning, true),
+            (Interaction::Rotating, true),
+            (Interaction::Idle, true),
+        ] {
+            ed.camera.turn = Turn::from_degrees(30.0);
+            ed.interaction = held;
+            ed.turn_by(15.0);
+            let after = if turns { 45.0 } else { 30.0 };
+            assert!((ed.camera.turn.degrees() - after).abs() < 1e-3, "{held:?}");
+            ed.reset_turn();
+            assert_eq!(ed.camera.turn.is_none(), turns, "{held:?}");
+        }
     }
 
     #[test]

@@ -29,13 +29,17 @@
 const MAX_DRAWS: u32 = 191u;
 
 struct View {
-    // doc = screen * scale + offset
+    // doc = screen * scale + offset + screen.yx * skew
+    //
+    // The pivot the camera turns and zooms about is the middle of the canvas
+    // region and is already in `offset`, so nothing here needs it.
     scale: vec2<f32>,
     offset: vec2<f32>,
     doc_size: vec2<f32>,
-    // Screen point the camera centre sits on — the middle of the canvas
-    // region, not of the window, since panels take a bite out of it.
-    pivot: vec2<f32>,
+    // The off-diagonal half of the map, which is the view being turned. Zero
+    // while it is upright, and **added last** so that upright the sum before it
+    // is the expression it always was and what is added is nothing.
+    skew: vec2<f32>,
     // Linear RGB; .a carries the stroke opacity.
     stroke_color: vec4<f32>,
     // Surround colour in *display* space, written straight out so it matches
@@ -76,19 +80,24 @@ struct View {
     // This one took the place of the padding word that was already here, so
     // the block is the same size it always was.
     stroke_blend: u32,
-    // How far past one texel a screen pixel reaches, in document texels per
-    // axis — `max(scale - 1, 0)` for the screen and **zero for everything
-    // else**. See `tile_box`, which is the whole of what reads it, and
+    // How far past one texel a screen pixel reaches, in document texels —
+    // `max(scale - 1, 0)` for the screen and **zero for everything else** — and
+    // which way in the document that reach lies for a step across the screen.
+    // See `tile_box`, which is the whole of what reads it, and
     // `CompositeParams::minify` for who decides.
     //
-    // Two scalars rather than a `vec2<f32>`: the arrays below are 16-aligned
-    // and this block ends on a 16-byte boundary, so the pair plus the two
-    // padding words keeps the layout the obvious one. The uniform-layout note
-    // in CLAUDE.md is why that is written out rather than trusted.
+    // `minify_by` is the length of the pair before it, passed rather than
+    // worked out: the tap count is a `ceil` of it, and a length that came out a
+    // last bit over a whole number would be one more tap.
+    //
+    // Scalars rather than vectors: the arrays below are 16-aligned and this
+    // block ends on a 16-byte boundary, so the three plus a padding word keep
+    // the layout the obvious one. The uniform-layout note in CLAUDE.md is why
+    // that is written out rather than trusted.
     minify_x: f32,
     minify_y: f32,
+    minify_by: f32,
     _pad0: f32,
-    _pad1: f32,
     // Per draw, bottom first: (opacity, blend mode, slot, visible). Packed as
     // floats to dodge std140's array-stride rules; every value is a small
     // integer or a 0..1 float, so the round trip is exact.
@@ -150,31 +159,28 @@ struct View {
 //
 // `samp` is clamp-to-edge, which is what an offset past the canvas border wants
 // and is the same thing `tile_bilinear` reproduces by hand for the atlas.
-fn scratch_box(tex: texture_2d<f32>, uv: vec2<f32>, spread: vec2<f32>) -> vec4<f32> {
-    let n = clamp(
-        vec2<i32>(ceil(spread)) + vec2<i32>(1),
-        vec2<i32>(1),
-        vec2<i32>(TILE_MINIFY_TAPS),
-    );
+fn scratch_box(tex: texture_2d<f32>, uv: vec2<f32>, spread: vec3<f32>) -> vec4<f32> {
+    let n = clamp(i32(ceil(spread.z)) + 1, 1, TILE_MINIFY_TAPS);
     // The exact identity at zoom 1 and above — see `tile_box`, whose tap count
     // this must agree with or the wet stroke is filtered differently from the
     // layer under it.
-    if (n.x == 1 && n.y == 1) {
+    if (n == 1) {
         return textureSampleLevel(tex, samp, uv, 0.0);
     }
-    let step = spread / v.doc_size;
+    let across = spread.xy / v.doc_size;
+    let down = vec2<f32>(-spread.y, spread.x) / v.doc_size;
     var sum = vec4<f32>(0.0);
-    for (var j = 0; j < n.y; j = j + 1) {
-        for (var i = 0; i < n.x; i = i + 1) {
+    for (var j = 0; j < n; j = j + 1) {
+        let row = uv + down * (f32(j) / f32(n - 1) - 0.5);
+        for (var i = 0; i < n; i = i + 1) {
             // End to end, exactly as `tile_box` does it and for the reason
             // stated there. These two have to agree tap for tap or the wet
             // stroke is filtered differently from the layer beneath it.
-            let at = vec2<f32>(f32(i), f32(j)) / vec2<f32>(n - vec2<i32>(1))
-                - vec2<f32>(0.5);
-            sum = sum + textureSampleLevel(tex, samp, uv + step * at, 0.0);
+            let at = f32(i) / f32(n - 1) - 0.5;
+            sum = sum + textureSampleLevel(tex, samp, row + across * at, 0.0);
         }
     }
-    return sum / f32(n.x * n.y);
+    return sum / f32(n * n);
 }
 
 // The stroke's colour at this fragment.
@@ -192,7 +198,7 @@ fn scratch_box(tex: texture_2d<f32>, uv: vec2<f32>, spread: vec2<f32>) -> vec4<f
 // matters: a mean of colours already divided by their own alphas weights a
 // nearly transparent tap as heavily as an opaque one, so the rim of a smudged
 // stroke would drag its own faint colour into the average.
-fn stroke_rgb(uv: vec2<f32>, spread: vec2<f32>) -> vec3<f32> {
+fn stroke_rgb(uv: vec2<f32>, spread: vec3<f32>) -> vec3<f32> {
     let picked = scratch_box(stroke_color_tex, uv, spread);
     // Un-premultiply. Where a smudging stroke has laid nothing down yet the
     // sample is all zeroes, and dividing would be a NaN, so the uniform colour
@@ -235,7 +241,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 @fragment
 fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let screen = frag.xy;
-    let doc = screen * v.scale + v.offset;
+    let doc = screen * v.scale + v.offset + screen.yx * v.skew;
     let uv = doc / v.doc_size;
 
     if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
@@ -248,7 +254,7 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // How far past one texel this screen pixel reaches. Zero at zoom 1 and
     // above, and zero for every internal consumer of this pass whatever its
     // zoom — see `CompositeParams::minify`.
-    let spread = vec2<f32>(v.minify_x, v.minify_y);
+    let spread = vec3<f32>(v.minify_x, v.minify_y, v.minify_by);
 
     // textureSampleLevel rather than textureSample: sampling inside a loop and
     // after a branch is non-uniform control flow, which implicit-derivative

@@ -11,10 +11,156 @@ use glam::Vec2;
 /// canvas does not occupy the whole window — tool rails and panels take a bite
 /// out of it, and the document should sit in the middle of what is left, not
 /// the middle of the window.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub center: Vec2,
     pub zoom: f32,
+    /// How far the picture is turned about `center` on screen.
+    ///
+    /// **Of the view and never of the pixels.** It is per document because the
+    /// rest of the camera is, it is written to no file, and [`Camera::fit`]
+    /// answers with none. Everything in document space (a brush's own angle, a
+    /// rectangle selection's sides, a flip's axis) is unaffected by it: those
+    /// describe the picture, and a stroke has to mean the same thing whichever
+    /// way round the page was held when it was drawn.
+    pub turn: Turn,
+}
+
+/// An angle the view is turned by, with its sine and cosine.
+///
+/// Positive is clockwise on screen, in the y-down frame both spaces share.
+///
+/// **The fields are private so the three numbers cannot disagree**, and the
+/// pair is kept rather than worked out per point because a marquee maps every
+/// vertex of its outline on every frame it is on screen.
+///
+/// **A quarter turn is exact.** `cos(90°)` in `f32` is `-4.4e-8` and not zero,
+/// which would give the two ends of one document edge screen coordinates a hair
+/// apart, and egui snaps a line to the pixel grid only where the two are
+/// *equal*. So the four right angles carry the integers they mean, and a page
+/// turned on its side draws a marquee as crisp as one that is upright. It also
+/// makes [`Turn::NONE`] the exact identity, which is tested for and skipped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Turn {
+    degrees: f32,
+    cos: f32,
+    sin: f32,
+}
+
+impl Default for Turn {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl Turn {
+    /// Upright.
+    pub const NONE: Turn = Turn {
+        degrees: 0.0,
+        cos: 1.0,
+        sin: 0.0,
+    };
+
+    /// How near a right angle counts as one. A fraction of a pixel across a
+    /// window, so nobody can see it, and it is what stops the residue of a sum
+    /// of steps leaving a view that says 0° and is not upright.
+    const FLUSH_DEGREES: f32 = 0.01;
+
+    /// The turn by `degrees`, brought into `-180..=180`. Anything that is not a
+    /// number is upright: a NaN here would be a picture that is nowhere.
+    pub fn from_degrees(degrees: f32) -> Self {
+        if !degrees.is_finite() {
+            return Self::NONE;
+        }
+        let mut d = degrees.rem_euclid(360.0);
+        if d > 180.0 {
+            d -= 360.0;
+        }
+        let quarter = (d / 90.0).round();
+        if (d - quarter * 90.0).abs() < Self::FLUSH_DEGREES {
+            let (degrees, cos, sin) = match quarter as i32 {
+                0 => return Self::NONE,
+                1 => (90.0, 0.0, 1.0),
+                -1 => (-90.0, 0.0, -1.0),
+                // Both ends of the range are the same half turn.
+                _ => (180.0, -1.0, 0.0),
+            };
+            return Self { degrees, cos, sin };
+        }
+        let (sin, cos) = d.to_radians().sin_cos();
+        Self {
+            degrees: d,
+            cos,
+            sin,
+        }
+    }
+
+    /// In `-180..=180`, clockwise positive.
+    pub fn degrees(self) -> f32 {
+        self.degrees
+    }
+
+    pub fn cos(self) -> f32 {
+        self.cos
+    }
+
+    pub fn sin(self) -> f32 {
+        self.sin
+    }
+
+    /// Upright, exactly.
+    pub fn is_none(self) -> bool {
+        self == Self::NONE
+    }
+
+    /// A document-space direction as it lies on screen.
+    pub fn rotate(self, v: Vec2) -> Vec2 {
+        if self.is_none() {
+            return v;
+        }
+        Vec2::new(
+            v.x * self.cos - v.y * self.sin,
+            v.x * self.sin + v.y * self.cos,
+        )
+    }
+
+    /// A screen direction as it lies in the document: [`Turn::rotate`] undone.
+    pub fn unrotate(self, v: Vec2) -> Vec2 {
+        if self.is_none() {
+            return v;
+        }
+        Vec2::new(
+            v.x * self.cos + v.y * self.sin,
+            v.y * self.cos - v.x * self.sin,
+        )
+    }
+}
+
+/// The part of the document a rectangle of the screen shows, for asking whether
+/// a document point is in it.
+///
+/// **Not a document rectangle**, which is what this used to be worked out as at
+/// two call sites from two opposite corners. Under a turn those two corners say
+/// nothing about the other two, and the box round all four holds parts of the
+/// document that are not on screen. So upright it is the rectangle it always
+/// was, and turned it is the screen's own test.
+#[derive(Clone, Copy, Debug)]
+pub struct Visible {
+    camera: Camera,
+    pivot: Vec2,
+    screen: (Vec2, Vec2),
+    doc: (Vec2, Vec2),
+}
+
+impl Visible {
+    pub fn contains(&self, doc: Vec2) -> bool {
+        let (at, (lo, hi)) = if self.camera.turn.is_none() {
+            (doc, self.doc)
+        } else {
+            (self.camera.doc_to_screen(doc, self.pivot), self.screen)
+        };
+        at.cmpge(lo).all() && at.cmple(hi).all()
+    }
 }
 
 /// What one screen pixel of drag along the zoom axis multiplies the zoom by.
@@ -38,7 +184,11 @@ impl Camera {
         ZOOM_DRAG_RATE.powf(crate::geom::drag_towards_more(delta))
     }
 
-    /// Frame the whole document inside a region of `viewport` size.
+    /// Frame the whole document inside a region of `viewport` size, upright.
+    ///
+    /// Upright because "show me the whole page" is also how somebody who has
+    /// lost track of the view asks for it back, and a fit that kept an odd
+    /// angle would leave them half lost.
     pub fn fit(doc_size: Vec2, viewport: Vec2) -> Self {
         let zoom = if doc_size.x > 0.0 && doc_size.y > 0.0 {
             (viewport.x / doc_size.x)
@@ -51,20 +201,79 @@ impl Camera {
         Self {
             center: doc_size * 0.5,
             zoom,
+            turn: Turn::NONE,
         }
     }
 
     pub fn doc_to_screen(&self, doc: Vec2, pivot: Vec2) -> Vec2 {
-        (doc - self.center) * self.zoom + pivot
+        self.turn.rotate((doc - self.center) * self.zoom) + pivot
     }
 
     pub fn screen_to_doc(&self, screen: Vec2, pivot: Vec2) -> Vec2 {
-        (screen - pivot) / self.zoom + self.center
+        self.turn.unrotate((screen - pivot) / self.zoom) + self.center
+    }
+
+    /// The part of the document the screen rectangle `lo` to `hi` shows.
+    pub fn visible(&self, lo: Vec2, hi: Vec2, pivot: Vec2) -> Visible {
+        let a = self.screen_to_doc(lo, pivot);
+        let b = self.screen_to_doc(hi, pivot);
+        Visible {
+            camera: *self,
+            pivot,
+            screen: (lo.min(hi), lo.max(hi)),
+            doc: (a.min(b), a.max(b)),
+        }
     }
 
     /// Drag the canvas by a screen-space delta.
     pub fn pan_by_screen(&mut self, delta: Vec2) {
-        self.center -= delta / self.zoom;
+        self.center -= self.turn.unrotate(delta / self.zoom);
+    }
+
+    /// Turn the view by `degrees`, clockwise positive, keeping the document
+    /// point under `anchor_screen` pinned.
+    pub fn rotate_at(&mut self, anchor_screen: Vec2, degrees: f32, pivot: Vec2) {
+        let to = Turn::from_degrees(self.turn.degrees() + degrees);
+        self.turn_to(anchor_screen, to, pivot);
+    }
+
+    /// [`Camera::rotate_at`] to an angle rather than by one, which is what a
+    /// gesture that sticks to the right angles needs: stepping there by
+    /// differences would arrive a rounding short of the exact one.
+    pub fn turn_to(&mut self, anchor_screen: Vec2, to: Turn, pivot: Vec2) {
+        let before = self.screen_to_doc(anchor_screen, pivot);
+        self.turn = to;
+        let after = self.screen_to_doc(anchor_screen, pivot);
+        self.center += before - after;
+    }
+
+    /// The scrollbars' spans, across and down, for a view of `viewport` screen
+    /// pixels.
+    ///
+    /// A bar runs along the *screen*, so under a turn it is about the box round
+    /// the turned document: what the horizontal one covers is how far the
+    /// picture reaches across the window, and dragging it moves the picture
+    /// across the window. That box depends on the angle and not on where the
+    /// camera is, so [`ScrollSpan`]'s fixed travel survives a turn, and upright
+    /// it is the document itself to the bit.
+    pub fn scroll_spans(&self, doc: Vec2, viewport: Vec2) -> [ScrollSpan; 2] {
+        let (size, centre) = if self.turn.is_none() {
+            (doc, self.center)
+        } else {
+            let (c, s) = (self.turn.cos().abs(), self.turn.sin().abs());
+            let size = Vec2::new(doc.x * c + doc.y * s, doc.x * s + doc.y * c);
+            (size, size * 0.5 + self.turn.rotate(self.center - doc * 0.5))
+        };
+        [
+            ScrollSpan::new(size.x, viewport.x, self.zoom, centre.x),
+            ScrollSpan::new(size.y, viewport.y, self.zoom, centre.y),
+        ]
+    }
+
+    /// Move the view by what [`ScrollSpan::pan_by`] answered: document units
+    /// along the *screen's* axes.
+    pub fn scroll_by(&mut self, by: Vec2) {
+        self.center += self.turn.unrotate(by);
     }
 
     /// Zoom by `factor`, keeping the document point under `anchor` pinned.
@@ -241,6 +450,7 @@ mod tests {
         let cam = Camera {
             center: vec2(100.0, 50.0),
             zoom: 2.5,
+            turn: Turn::NONE,
         };
         let pivot = vec2(400.0, 300.0);
         let doc = vec2(37.0, 129.0);
@@ -255,6 +465,7 @@ mod tests {
         let cam = Camera {
             center: vec2(1024.0, 1024.0),
             zoom: 0.4,
+            turn: Turn::NONE,
         };
         // A viewport with a 48px rail on the left and a 264px panel on the
         // right: the free region's centre is not the window's centre.
@@ -268,6 +479,7 @@ mod tests {
         let mut cam = Camera {
             center: vec2(100.0, 100.0),
             zoom: 1.0,
+            turn: Turn::NONE,
         };
         let pivot = vec2(400.0, 300.0);
         let anchor = vec2(200.0, 150.0);
@@ -609,11 +821,210 @@ mod tests {
         let mut cam = Camera {
             center: Vec2::ZERO,
             zoom: 1.0,
+            turn: Turn::NONE,
         };
         let pivot = vec2(400.0, 300.0);
         for _ in 0..200 {
             cam.zoom_at(Vec2::ZERO, 2.0, pivot);
         }
         assert!(cam.zoom <= Camera::MAX_ZOOM);
+    }
+
+    // --- the turned view ---------------------------------------------------
+
+    const PIVOT: Vec2 = Vec2::new(412.0, 301.0);
+
+    fn turned(degrees: f32) -> Camera {
+        Camera {
+            center: vec2(310.0, 95.0),
+            zoom: 1.7,
+            turn: Turn::from_degrees(degrees),
+        }
+    }
+
+    #[test]
+    fn a_turned_view_still_goes_there_and_back() {
+        for degrees in (-180..=180).step_by(5) {
+            let cam = turned(degrees as f32);
+            for doc in [vec2(0.0, 0.0), vec2(700.0, 0.0), vec2(37.0, 499.0)] {
+                let round = cam.screen_to_doc(cam.doc_to_screen(doc, PIVOT), PIVOT);
+                assert!((round - doc).length() < 2e-3, "{degrees}: {round:?}");
+            }
+        }
+    }
+
+    /// The direction, which a round trip is blind to: a camera that turned the
+    /// other way would pass every other test here.
+    #[test]
+    fn a_positive_turn_is_clockwise_on_screen() {
+        let cam = turned(90.0);
+        // To the right of the middle in the document is below it on screen.
+        let at = cam.doc_to_screen(cam.center + vec2(10.0, 0.0), PIVOT);
+        assert_eq!(at, PIVOT + vec2(0.0, 17.0));
+        // And a little of a turn puts it a little below the right.
+        let at = turned(10.0).doc_to_screen(cam.center + vec2(10.0, 0.0), PIVOT);
+        assert!(at.y > PIVOT.y && at.x > PIVOT.x);
+    }
+
+    #[test]
+    fn an_upright_view_is_the_camera_it_was_to_the_bit() {
+        let mut cam = turned(0.0);
+        assert!(cam.turn.is_none());
+        for doc in [vec2(0.3, 11.7), vec2(699.9, 0.1), vec2(-5.5, 1e6)] {
+            let old = (doc - cam.center) * cam.zoom + PIVOT;
+            assert_eq!(cam.doc_to_screen(doc, PIVOT), old);
+            let back = (old - PIVOT) / cam.zoom + cam.center;
+            assert_eq!(cam.screen_to_doc(old, PIVOT), back);
+        }
+        let old = cam.center - vec2(3.3, -7.1) / cam.zoom;
+        cam.pan_by_screen(vec2(3.3, -7.1));
+        assert_eq!(cam.center, old);
+    }
+
+    #[test]
+    fn the_right_angles_are_exact() {
+        for (degrees, cos, sin) in [
+            (0.0, 1.0, 0.0),
+            (90.0, 0.0, 1.0),
+            (180.0, -1.0, 0.0),
+            (-180.0, -1.0, 0.0),
+            (270.0, 0.0, -1.0),
+            (-90.0, 0.0, -1.0),
+            (360.0, 1.0, 0.0),
+            (720.0, 1.0, 0.0),
+            (89.995, 0.0, 1.0),
+            (-1e-30, 1.0, 0.0),
+        ] {
+            let turn = Turn::from_degrees(degrees);
+            assert_eq!((turn.cos(), turn.sin()), (cos, sin), "{degrees}");
+        }
+        // What that buys: both ends of a document edge land on one line.
+        let cam = turned(90.0);
+        let a = cam.doc_to_screen(vec2(13.0, 7.0), PIVOT);
+        let b = cam.doc_to_screen(vec2(613.0, 7.0), PIVOT);
+        assert_eq!(a.x, b.x);
+    }
+
+    #[test]
+    fn an_angle_is_kept_within_a_turn_and_a_bad_one_is_upright() {
+        assert_eq!(Turn::from_degrees(190.0).degrees(), -170.0);
+        assert_eq!(Turn::from_degrees(-190.0).degrees(), 170.0);
+        assert!(Turn::from_degrees(f32::NAN).is_none());
+        assert!(Turn::from_degrees(f32::INFINITY).is_none());
+        // Twenty-four presses of fifteen degrees come back upright.
+        let mut cam = turned(0.0);
+        for _ in 0..24 {
+            cam.rotate_at(PIVOT, 15.0, PIVOT);
+        }
+        assert!(cam.turn.is_none(), "{:?}", cam.turn);
+    }
+
+    #[test]
+    fn turning_and_zooming_both_keep_the_anchor_pinned() {
+        for start in [0.0, 33.0, -120.0] {
+            let mut cam = turned(start);
+            let anchor = vec2(120.0, 560.0);
+            let under = cam.screen_to_doc(anchor, PIVOT);
+            for (by, factor) in [(17.0, 1.3), (-80.0, 0.4), (200.0, 2.0)] {
+                cam.rotate_at(anchor, by, PIVOT);
+                assert!((cam.screen_to_doc(anchor, PIVOT) - under).length() < 2e-3);
+                cam.zoom_at(anchor, factor, PIVOT);
+                assert!((cam.screen_to_doc(anchor, PIVOT) - under).length() < 2e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn turning_about_the_middle_of_the_view_leaves_the_centre_alone() {
+        let mut cam = turned(12.0);
+        cam.rotate_at(PIVOT, 41.0, PIVOT);
+        assert_eq!(cam.center, turned(0.0).center);
+        assert_eq!(cam.turn.degrees(), 53.0);
+    }
+
+    #[test]
+    fn a_pan_moves_the_picture_with_the_hand_whatever_the_angle() {
+        for degrees in [0.0, 30.0, 90.0, -145.0] {
+            let mut cam = turned(degrees);
+            let doc = vec2(200.0, 80.0);
+            let before = cam.doc_to_screen(doc, PIVOT);
+            cam.pan_by_screen(vec2(25.0, -9.0));
+            let moved = cam.doc_to_screen(doc, PIVOT) - before;
+            assert!((moved - vec2(25.0, -9.0)).length() < 1e-2, "{moved:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_visible_under_a_turn_is_what_lands_in_the_view() {
+        let (lo, hi) = (vec2(112.0, 201.0), vec2(712.0, 401.0));
+        for degrees in [0.0, 45.0, 90.0, -30.0] {
+            let cam = turned(degrees);
+            let seen = cam.visible(lo, hi, PIVOT);
+            let (mut inside, mut outside) = (0, 0);
+            for x in (-400..1100).step_by(37) {
+                for y in (-400..900).step_by(37) {
+                    let doc = vec2(x as f32, y as f32);
+                    let at = cam.doc_to_screen(doc, PIVOT);
+                    let on = at.cmpge(lo).all() && at.cmple(hi).all();
+                    assert_eq!(seen.contains(doc), on, "{degrees} at {doc:?}");
+                    inside += usize::from(on);
+                    outside += usize::from(!on);
+                }
+            }
+            assert!(inside > 10 && outside > 10);
+        }
+    }
+
+    /// The bars run along the screen, so a page on its side swaps what they
+    /// cover, and in between they cover the box round it.
+    #[test]
+    fn the_bars_cover_the_box_round_the_turned_page() {
+        let doc = vec2(700.0, 500.0);
+        let view = vec2(900.0, 300.0);
+        let mut cam = turned(0.0);
+        let [across, down] = cam.scroll_spans(doc, view);
+        assert_eq!(
+            across,
+            ScrollSpan::new(700.0, 900.0, cam.zoom, cam.center.x)
+        );
+        assert_eq!(down, ScrollSpan::new(500.0, 300.0, cam.zoom, cam.center.y));
+
+        cam.turn = Turn::from_degrees(90.0);
+        let [across, down] = cam.scroll_spans(doc, view);
+        assert_eq!((across.doc, down.doc), (500.0, 700.0));
+        // Clockwise, so the document's left edge is the top and its top edge
+        // is the right.
+        assert_eq!((across.centre, down.centre), (500.0 - 95.0, 310.0));
+
+        cam.turn = Turn::from_degrees(45.0);
+        let [across, _] = cam.scroll_spans(doc, view);
+        assert!((across.doc - 1200.0 * 0.5f32.sqrt()).abs() < 1e-2);
+    }
+
+    #[test]
+    fn a_bar_moves_the_view_along_its_own_axis_under_a_turn() {
+        let doc = vec2(700.0, 500.0);
+        let view = vec2(900.0, 300.0);
+        for degrees in [0.0, 90.0, 28.0, -160.0] {
+            let mut cam = turned(degrees);
+            cam.center = doc * 0.5;
+            let [across, down] = cam.scroll_spans(doc, view);
+            let by = across.pan_by(0.1);
+            assert!(by > 0.0);
+            let mark = cam.doc_to_screen(vec2(50.0, 60.0), PIVOT);
+            cam.scroll_by(vec2(by, 0.0));
+            let moved = cam.doc_to_screen(vec2(50.0, 60.0), PIVOT) - mark;
+            // Along the bar and not across it, the picture going the other way.
+            assert!((moved.x + by * cam.zoom).abs() < 1e-2 && moved.y.abs() < 1e-2);
+            let [after, still] = cam.scroll_spans(doc, view);
+            assert!((after.centre - across.centre - by).abs() < 1e-2);
+            assert!((still.centre - down.centre).abs() < 1e-2);
+        }
+    }
+
+    #[test]
+    fn a_fit_is_upright() {
+        let cam = Camera::fit(vec2(700.0, 500.0), vec2(300.0, 300.0));
+        assert!(cam.turn.is_none());
     }
 }

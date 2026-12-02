@@ -104,6 +104,11 @@ pub struct UiActions {
     /// them, so all four of that menu's rows are carried out in one place.
     pub zoom_in: bool,
     pub zoom_out: bool,
+    /// The View menu's three rotation rows and the status bar's reset, carried
+    /// out where the keys are.
+    pub turn_left: bool,
+    pub turn_right: bool,
+    pub reset_turn: bool,
     /// Set the Text module's block and float it over the canvas. The caller's,
     /// because it blocks on a font file and on the rasteriser and then does
     /// exactly what a paste does — `Clip::place`, `begin_float`, and the
@@ -442,6 +447,7 @@ pub fn draw(root: &mut egui::Ui, ed: &mut Editor) -> UiOutput {
             transform_box(ui, &p, ed, rect);
             canvas_scrollbars(ui, &p, ed, rect);
             brush_size_preview(ui, &p, ed);
+            turn_readout(ui.painter(), &p, ed, rect);
             // After the preview, so the pen sits on top of the ring rather
             // than under it. Both are drawn when Alt is held with a pen, and
             // deliberately: they answer different questions — the ring is a
@@ -624,30 +630,56 @@ fn sheet_marks(painter: &egui::Painter, p: &Palette, ed: &Editor, view: Rect) {
     };
     let per_mm = 1.0 / umber_core::sheet::mm_per_pixel(ed.doc.dpi);
     let to_screen = crate::vectorview::screen_mapping(&ed.camera, view, ed.pixels_per_point);
-    let on_screen = |r: umber_core::sheet::RectMm| {
-        Rect::from_min_max(to_screen(r.min * per_mm), to_screen(r.max * per_mm))
+    let corners = |r: umber_core::sheet::RectMm| {
+        crate::vectorview::corners(r.min * per_mm, r.max * per_mm).map(to_screen)
     };
     let device = painter.ctx().pixels_per_point().max(1e-3);
     let hairline = 1.0 / device;
     let painter = painter.with_clip_rect(view);
     for zone in marks.keep_clear() {
-        painter.rect_stroke(
-            on_screen(zone),
-            0.0,
+        painter.add(upright_or_quad(
+            corners(zone),
+            egui::Color32::TRANSPARENT,
             Stroke::new(hairline, p.accent_dim),
             egui::StrokeKind::Inside,
-        );
+        ));
     }
     let under = Stroke::new(hairline, p.accent_underlay());
     for fill in marks.fills() {
-        painter.add(egui::epaint::RectShape::new(
-            on_screen(fill),
-            0.0,
+        painter.add(upright_or_quad(
+            corners(fill),
             p.accent,
             under,
             egui::StrokeKind::Outside,
         ));
     }
+}
+
+/// A document rectangle on screen, from its corners in order round it.
+///
+/// A rectangle's own shape wherever it lies square to the window, which a right
+/// angle keeps it: that is the shape egui puts on the pixel grid, and it is what
+/// was drawn before the view could turn. A quad otherwise.
+fn upright_or_quad(
+    corners: [egui::Pos2; 4],
+    fill: egui::Color32,
+    stroke: Stroke,
+    kind: egui::StrokeKind,
+) -> egui::Shape {
+    let [a, b, c, _] = corners;
+    if (a.x == b.x && b.y == c.y) || (a.y == b.y && b.x == c.x) {
+        let rect = Rect::from_two_pos(a, c);
+        return egui::epaint::RectShape::new(rect, 0.0, fill, stroke, kind).into();
+    }
+    let mut stroke = egui::epaint::PathStroke::from(stroke);
+    stroke.kind = kind;
+    egui::epaint::PathShape {
+        points: corners.to_vec(),
+        closed: true,
+        fill,
+        stroke,
+    }
+    .into()
 }
 
 /// Every visible vector layer's cut and plot paths, as solid two-tone lines.
@@ -868,6 +900,7 @@ struct PaintKey {
     boxed: bool,
     center: [u32; 2],
     zoom: u32,
+    turn: u32,
     view: [u32; 4],
     ppp: u32,
     device: u32,
@@ -895,10 +928,10 @@ pub(crate) fn path_marks(ed: &Editor, view: Rect, out: &mut Vec<PathMark>) -> us
     let mut walked = 0;
     let ppp = ed.pixels_per_point;
     let to_screen = crate::vectorview::screen_mapping(&ed.camera, view, ppp);
-    // Nodes are culled in the document, against the view as a box of document
-    // pixels, so a node outside it is never mapped at all.
-    let (lo, hi) = crate::vectorview::view_in_document(&ed.camera, view, ppp);
-    let in_view = |at: glam::Vec2| at.cmpge(lo).all() && at.cmple(hi).all();
+    // Nodes are culled in the document wherever the view is upright, so a node
+    // outside it is never mapped at all.
+    let seen = crate::vectorview::view_in_document(&ed.camera, view, ppp);
+    let in_view = |at: glam::Vec2| seen.contains(at);
     let tool = &ed.path_tool;
     // **The gate counts the stored path and the marks draw the dragged copy.**
     // A drag moves nodes and never adds one, so the two hold the same number,
@@ -1075,6 +1108,7 @@ fn path_tool_marks(painter: &egui::Painter, p: &Palette, ed: &mut Editor, view: 
         boxed,
         center: [ed.camera.center.x.to_bits(), ed.camera.center.y.to_bits()],
         zoom: ed.camera.zoom.to_bits(),
+        turn: ed.camera.turn.degrees().to_bits(),
         view: [
             view.min.x.to_bits(),
             view.min.y.to_bits(),
@@ -1624,15 +1658,22 @@ fn selection_buttons(
     let camera = ed.camera;
     let to_screen = |doc: glam::Vec2| {
         let s = camera.doc_to_screen(doc, pivot);
-        glam::Vec2::new(s.x / scale, s.y / scale)
+        pos2(s.x / scale, s.y / scale)
     };
 
-    let anchor = umber_core::Rect::new(
-        to_screen(glam::Vec2::new(bounds.x as f32, bounds.y as f32)),
-        to_screen(glam::Vec2::new(
+    // The box round it on screen, which is the marquee itself only while the
+    // view is upright. The buttons never turn, for `flip_buttons`' reason.
+    let around = crate::vectorview::box_on_screen(
+        glam::Vec2::new(bounds.x as f32, bounds.y as f32),
+        glam::Vec2::new(
             (bounds.x + bounds.width) as f32,
             (bounds.y + bounds.height) as f32,
-        )),
+        ),
+        to_screen,
+    );
+    let anchor = umber_core::Rect::new(
+        glam::Vec2::new(around.min.x, around.min.y),
+        glam::Vec2::new(around.max.x, around.max.y),
     );
     // Placed inside what the scrollbars have left, not the whole region: they
     // are drawn after this and win a tie, so a Cut button flush against the
@@ -1848,12 +1889,12 @@ fn canvas_scrollbars(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor, rect: Rect
     if let Some(at) = bars.at[1]
         && let Some(by) = widgets::canvas_scrollbar(ui, p, at, bars.down, true, live)
     {
-        ed.camera.center.y += by;
+        ed.camera.scroll_by(glam::Vec2::new(0.0, by));
     }
     if let Some(at) = bars.at[0]
         && let Some(by) = widgets::canvas_scrollbar(ui, p, at, bars.across, false, live)
     {
-        ed.camera.center.x += by;
+        ed.camera.scroll_by(glam::Vec2::new(by, 0.0));
     }
 }
 
@@ -1877,10 +1918,8 @@ fn scrollbars(ed: &Editor, rect: Rect) -> Scrollbars {
     // region actually being laid out this frame rather than from last frame's
     // `canvas_size`.
     let scale = ed.pixels_per_point.max(1e-3);
-    let doc = ed.doc.size_vec2();
-    let zoom = ed.camera.zoom;
-    let across = ScrollSpan::new(doc.x, rect.width() * scale, zoom, ed.camera.center.x);
-    let down = ScrollSpan::new(doc.y, rect.height() * scale, zoom, ed.camera.center.y);
+    let viewport = glam::Vec2::new(rect.width(), rect.height()) * scale;
+    let [across, down] = ed.camera.scroll_spans(ed.doc.size_vec2(), viewport);
 
     let bar = metrics::SCROLLBAR;
     // A track too short to hold a thumb is refused outright rather than drawn
@@ -2173,7 +2212,7 @@ fn loupe_overlay(root: &egui::Ui, p: &Palette, ed: &Editor) {
         egui::Color32::from_rgb(r, g, b)
     });
     let mark = match seen.patch.as_ref() {
-        Some(patch) => loupe_cells(&painter, patch, centre, taken),
+        Some(patch) => loupe_cells(&painter, patch, centre, seen.turn, taken),
         // Only the one pixel could be read, so it is shown large rather than
         // magnified into a grid it never had. The alternative — a fake
         // neighbourhood — is the one thing this control may not do.
@@ -2187,7 +2226,7 @@ fn loupe_overlay(root: &egui::Ui, p: &Palette, ed: &Editor) {
 
     loupe_glass(&painter, p, centre);
 
-    if let Some(rect) = mark {
+    if let Some(corners) = mark {
         // Over the glass rather than under it, because this is the one mark
         // here that is aimed by rather than looked at, and the thickness wash
         // would dim it. It sits in the middle of the disc where that wash is
@@ -2198,12 +2237,12 @@ fn loupe_overlay(root: &egui::Ui, p: &Palette, ed: &Editor) {
         // way a fixed ink could work here would be if the loupe were never
         // aimed at the theme's own extremes, which is exactly what it is for.
         let on = taken.unwrap_or(p.popover);
-        painter.rect_stroke(
-            rect,
-            0.0,
+        painter.add(upright_or_quad(
+            corners,
+            egui::Color32::TRANSPARENT,
             Stroke::new(1.5, contrast::ink_on(on, Ink::Strong)),
             egui::StrokeKind::Outside,
-        );
+        ));
     }
 }
 
@@ -2468,14 +2507,47 @@ fn loupe_glass(painter: &egui::Painter, p: &Palette, centre: egui::Pos2) {
 /// asserts that against `CELL`. The two agree for the `loupe::CELLS`-wide patch
 /// both producers make.
 ///
-/// It returns the mark rather than drawing it, so [`loupe_overlay`] can put it
-/// over the glass. See there for why.
+/// It returns the mark's corners rather than drawing it, so [`loupe_overlay`]
+/// can put it over the glass. See there for why.
+///
+/// **A turned grid is the same grid turned about the middle of the lens**, and
+/// the whole of the argument above is about a circle, so none of it moves. It is
+/// one mesh rather than a rectangle a cell, because two feathered quads leave a
+/// hairline between them where two rectangles on the pixel grid do not.
 fn loupe_cells(
     painter: &egui::Painter,
     patch: &loupe::Patch,
     centre: egui::Pos2,
+    turn: umber_core::Turn,
     taken: Option<egui::Color32>,
-) -> Option<Rect> {
+) -> Option<[egui::Pos2; 4]> {
+    let corners = |rect: Rect| {
+        crate::vectorview::corners(
+            glam::Vec2::new(rect.min.x, rect.min.y),
+            glam::Vec2::new(rect.max.x, rect.max.y),
+        )
+        .map(|at| {
+            if turn.is_none() {
+                return pos2(at.x, at.y);
+            }
+            let by = turn.rotate(at - glam::Vec2::new(centre.x, centre.y));
+            centre + vec2(by.x, by.y)
+        })
+    };
+    let mut turned = egui::Mesh::default();
+    let mut cell_filled = |rect: Rect, fill: egui::Color32| {
+        if turn.is_none() {
+            painter.rect_filled(rect, 0.0, fill);
+            return;
+        }
+        let first = turned.vertices.len() as u32;
+        for at in corners(rect) {
+            turned.colored_vertex(at, fill);
+        }
+        turned.add_triangle(first, first + 1, first + 2);
+        turned.add_triangle(first, first + 2, first + 3);
+    };
+
     let size = patch.size();
     let cell = 2.0 * loupe::RADIUS / size as f32;
     let reach = loupe::RADIUS + cell;
@@ -2506,19 +2578,22 @@ fn loupe_cells(
             if col == middle && row == middle {
                 // Unclipped: the middle of an odd grid is nowhere near the
                 // boundary, and the mark has to sit on the whole cell.
-                mark = Some(Rect::from_min_size(
+                mark = Some(corners(Rect::from_min_size(
                     pos2(top_left.x + col as f32 * cell, y0),
                     vec2(cell, cell),
-                ));
+                )));
                 if let Some(fill) = taken {
-                    painter.rect_filled(rect, 0.0, fill);
+                    cell_filled(rect, fill);
                 }
                 continue;
             }
             if let Some([r, g, b]) = patch.at(col, row) {
-                painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(r, g, b));
+                cell_filled(rect, egui::Color32::from_rgb(r, g, b));
             }
         }
+    }
+    if !turned.is_empty() {
+        painter.add(egui::Shape::mesh(turned));
     }
 
     mark
@@ -2533,7 +2608,7 @@ fn menu_bar(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &mut UiAct
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| file_menu(ui, ed, actions));
             ui.menu_button("Edit", |ui| edit_menu(ui, ed, actions));
-            ui.menu_button("View", |ui| view_menu(ui, actions));
+            ui.menu_button("View", |ui| view_menu(ui, ed, actions));
 
             ui.menu_button("Window", |ui| {
                 panels::window_menu(ui, ed);
@@ -2957,9 +3032,9 @@ fn edit_menu(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut UiActions) {
 
 /// The View menu's rows.
 ///
-/// It takes no [`Editor`], which is the shape of the whole menu: all four rows
-/// are requests the caller carries out, so there is nothing here to write.
-fn view_menu(ui: &mut egui::Ui, actions: &mut UiActions) {
+/// The [`Editor`] is read and never written, which is the shape of the whole
+/// menu: every row is a request the caller carries out.
+fn view_menu(ui: &mut egui::Ui, ed: &Editor, actions: &mut UiActions) {
     // Four rows for the four bound View actions. Zoom in and Zoom
     // out had none, and the other two showed no key and named
     // themselves: "Fit to window" here against "Fit to view" on the
@@ -2982,6 +3057,54 @@ fn view_menu(ui: &mut egui::Ui, actions: &mut UiActions) {
         actions.zoom_out = true;
         ui.close();
     }
+    ui.separator();
+    if menu_item(ui, Action::RotateViewLeft, true).clicked() {
+        actions.turn_left = true;
+        ui.close();
+    }
+    if menu_item(ui, Action::RotateViewRight, true).clicked() {
+        actions.turn_right = true;
+        ui.close();
+    }
+    // Dead while the view is upright, because there is nothing for it to do.
+    if menu_item(ui, Action::ResetRotation, !ed.camera.turn.is_none()).clicked() {
+        actions.reset_turn = true;
+        ui.close();
+    }
+}
+
+/// The view's angle, as the status bar and the canvas both write it.
+fn turn_label(turn: umber_core::Turn) -> String {
+    // To a tenth, and a whole number wherever it is one. The added zero is what
+    // turns a "-0" into a "0".
+    let tenths = (turn.degrees() * 10.0).round() / 10.0 + 0.0;
+    format!("{tenths}°")
+}
+
+/// The angle, over the canvas, while a hand is turning it.
+///
+/// At the top of the view rather than beside the pointer, because the pointer
+/// is two fingers as often as not and a figure beside them is under the hand.
+/// The status bar has it too, for afterwards.
+fn turn_readout(painter: &egui::Painter, p: &Palette, ed: &Editor, rect: Rect) {
+    if !ed.turning_view() {
+        return;
+    }
+    let galley = painter.layout_no_wrap(
+        turn_label(ed.camera.turn),
+        FontId::proportional(text::BODY),
+        p.text_strong,
+    );
+    let size = galley.size() + vec2(20.0, 10.0);
+    let plate = Align2::CENTER_TOP.anchor_size(rect.center_top() + vec2(0.0, 16.0), size);
+    painter.rect(
+        plate,
+        metrics::RADIUS,
+        p.popover,
+        Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(plate.center() - galley.size() * 0.5, galley, p.text_strong);
 }
 
 /// A way to look at each of the update dialog's screens without a release to
@@ -3406,8 +3529,8 @@ const fn navigate_hint(tool: Tool) -> (&'static str, &'static str, f32) {
         ),
         Tool::Pan => (
             "Drag on the canvas to move the picture.",
-            "Hold Space to do the same with any tool in hand.",
-            250.0,
+            "Hold Space to do it with any tool in hand, and Shift as well to turn it.",
+            345.0,
         ),
     }
 }
@@ -4395,6 +4518,19 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &mut UiA
                     &shortcuts::labelled("Fit the whole document in the window", Action::FitView),
                 ) {
                     actions.fit_view = true;
+                }
+                // Only while there is something to say, so it is never a link
+                // that does nothing. It is also the way back upright for
+                // somebody with no keyboard.
+                if !ed.camera.turn.is_none()
+                    && status_link(
+                        ui,
+                        p,
+                        &turn_label(ed.camera.turn),
+                        &shortcuts::labelled("Set the view upright", Action::ResetRotation),
+                    )
+                {
+                    actions.reset_turn = true;
                 }
             })
             .response
@@ -5736,7 +5872,7 @@ mod tests {
             match self {
                 Menu::File => super::file_menu(ui, ed, actions),
                 Menu::Edit => super::edit_menu(ui, ed, actions),
-                Menu::View => super::view_menu(ui, actions),
+                Menu::View => super::view_menu(ui, ed, actions),
             }
         }
     }
@@ -7227,6 +7363,94 @@ mod tests {
         println!("wrote {written} shots to {}", dir.display());
     }
 
+    /// Everything drawn over the canvas, over a page turned three ways, for
+    /// looking at: what an assertion about positions cannot see is whether the
+    /// marks still look like themselves on a slant. The page itself is a plain
+    /// fill, since the composite is `gpu_pipeline`'s to check.
+    ///
+    /// ```text
+    /// cargo test -p umber-app --lib turned_view_preview -- --ignored
+    /// ```
+    #[test]
+    #[ignore = "writes preview PNGs and wants a GPU; run deliberately"]
+    #[cfg(debug_assertions)]
+    fn turned_view_preview() {
+        use crate::docshot;
+        use crate::loupe;
+        let Some(mut stage) = docshot::Stage::new() else {
+            eprintln!("no GPU adapter: nothing to draw into. Skipped.");
+            return;
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/turned-view");
+        std::fs::create_dir_all(&dir).expect("create the preview directory");
+        let field = vec2(640.0, 480.0);
+        for degrees in [0.0, 30.0, 90.0] {
+            let mut ed = editor_for_marks(true);
+            ed.pixels_per_point = 2.0;
+            ed.camera.zoom = 0.7;
+            ed.camera.turn = umber_core::Turn::from_degrees(degrees);
+            let ring = [
+                glam::Vec2::new(200.0, 250.0),
+                glam::Vec2::new(520.0, 250.0),
+                glam::Vec2::new(520.0, 420.0),
+                glam::Vec2::new(200.0, 420.0),
+            ];
+            ed.selection = Some(std::sync::Arc::new(
+                umber_core::selection::Selection::from_rings(vec![ring.to_vec()], ed.doc.size)
+                    .expect("a selection"),
+            ));
+            ed.layers
+                .add_vector_layer(
+                    "Cut lines",
+                    one_path(
+                        umber_core::PathRole::Cut,
+                        glam::Vec2::new(150.0, 600.0),
+                        glam::Vec2::new(850.0, 600.0),
+                    ),
+                )
+                .expect("room for a layer");
+            ed.interaction = crate::editor::Interaction::Rotating;
+            let cells = loupe::CELLS;
+            let texels = (0..cells * cells)
+                .map(|i| {
+                    let (x, y) = (i % cells, i / cells);
+                    Some(if y == cells / 2 {
+                        [30, 30, 200]
+                    } else {
+                        [(x * 22) as u8, (y * 22) as u8, 90]
+                    })
+                })
+                .collect();
+            ed.loupe = Some(loupe::Loupe {
+                turn: ed.camera.turn,
+                at: glam::Vec2::new(900.0, 560.0),
+                taken: Some(umber_core::Color::from_srgb_u8(30, 30, 200, 255)),
+                patch: loupe::Patch::new(cells, texels),
+            });
+            let palette = Palette::of(ThemeKind::Graphite);
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, field);
+            let page = crate::vectorview::corners(glam::Vec2::ZERO, ed.doc.size_vec2()).map(
+                crate::vectorview::screen_mapping(&ed.camera, rect, ed.pixels_per_point),
+            );
+            let image = stage.shoot(field, 2.0, &palette, palette.backdrop, |ui| {
+                ui.painter().add(super::upright_or_quad(
+                    page,
+                    egui::Color32::WHITE,
+                    egui::Stroke::NONE,
+                    egui::StrokeKind::Middle,
+                ));
+                super::sheet_marks(ui.painter(), &palette, &ed, rect);
+                super::vector_paths(ui.painter(), &palette, &mut ed, rect);
+                super::selection_outline(ui, &palette, &mut ed, rect);
+                super::selection_buttons(ui, &palette, &mut ed, rect, &mut UiActions::default());
+                super::canvas_scrollbars(ui, &palette, &mut ed, rect);
+                super::loupe_overlay(ui, &palette, &ed);
+                super::turn_readout(ui.painter(), &palette, &ed, rect);
+            });
+            docshot::write_png(&dir.join(format!("{degrees}.png")), &image).expect("write the png");
+        }
+    }
+
     // -----------------------------------------------------------------------
     // The eyedropper's loupe
     // -----------------------------------------------------------------------
@@ -7356,6 +7580,7 @@ mod tests {
         // two-state reading applied to a painter.
         let taken = umber_core::Color::from_srgb_u8(220, 30, 140, 255);
         let (_, rects) = draw_loupe(crate::loupe::Loupe {
+            turn: umber_core::Turn::NONE,
             at: glam::Vec2::new(600.0, 400.0),
             taken: Some(taken),
             patch: Some(patch_of([12, 200, 60], Some([9, 9, 9]))),
@@ -7397,11 +7622,13 @@ mod tests {
         let holed = crate::loupe::Patch::new(crate::loupe::CELLS, texels).expect("a patch");
 
         let (_, with_all) = draw_loupe(crate::loupe::Loupe {
+            turn: umber_core::Turn::NONE,
             at,
             taken: Some(taken),
             patch: Some(full),
         });
         let (_, with_hole) = draw_loupe(crate::loupe::Loupe {
+            turn: umber_core::Turn::NONE,
             at,
             taken: Some(taken),
             patch: Some(holed),
@@ -7423,6 +7650,7 @@ mod tests {
         // interface that would certainly be under it.
         let at = glam::Vec2::new(600.0, 400.0);
         let (ctx, _) = draw_loupe(crate::loupe::Loupe {
+            turn: umber_core::Turn::NONE,
             at,
             taken: Some(umber_core::Color::from_srgb_u8(10, 10, 10, 255)),
             patch: Some(patch_of([80, 80, 80], Some([80, 80, 80]))),
@@ -7454,6 +7682,7 @@ mod tests {
         ed.ui.tool = crate::editor::Tool::Eyedropper;
         ed.cursor = at;
         ed.loupe = Some(crate::loupe::Loupe {
+            turn: umber_core::Turn::NONE,
             at,
             taken: Some(umber_core::Color::from_srgb_u8(7, 130, 240, 255)),
             patch: None,
@@ -7534,6 +7763,7 @@ mod tests {
             ed.ui.tool = crate::editor::Tool::Eyedropper;
             ed.cursor = at;
             ed.loupe = Some(crate::loupe::Loupe {
+                turn: umber_core::Turn::NONE,
                 at,
                 taken: Some(umber_core::Color::from_srgb_u8(224, 196, 120, 255)),
                 patch: Some(patch.clone()),
@@ -7600,6 +7830,7 @@ mod tests {
         // old picture was worst.
         let at = glam::Vec2::new(600.0, 400.0);
         let (_, rects) = draw_loupe(crate::loupe::Loupe {
+            turn: umber_core::Turn::NONE,
             at,
             taken: Some(umber_core::Color::from_srgb_u8(80, 80, 80, 255)),
             patch: Some(patch_of([80, 80, 80], Some([80, 80, 80]))),
@@ -7653,6 +7884,7 @@ mod tests {
             ed.ui.tool = crate::editor::Tool::Eyedropper;
             ed.cursor = at;
             ed.loupe = Some(crate::loupe::Loupe {
+                turn: umber_core::Turn::NONE,
                 at,
                 taken: Some(umber_core::Color::from_srgb_u8(80, 80, 80, 255)),
                 patch: Some(patch_of([80, 80, 80], Some([80, 80, 80]))),
@@ -7697,6 +7929,7 @@ mod tests {
             ed.ui.tool = crate::editor::Tool::Eyedropper;
             ed.cursor = at;
             ed.loupe = Some(crate::loupe::Loupe {
+                turn: umber_core::Turn::NONE,
                 at,
                 taken: Some(umber_core::Color::from_srgb_u8(80, 80, 80, 255)),
                 patch: Some(patch_of([80, 80, 80], Some([80, 80, 80]))),
@@ -7776,6 +8009,7 @@ mod tests {
                 ed.ui.tool = crate::editor::Tool::Eyedropper;
                 ed.cursor = at;
                 ed.loupe = Some(crate::loupe::Loupe {
+                    turn: umber_core::Turn::NONE,
                     at,
                     taken: Some(umber_core::Color::from_srgb_u8(80, 80, 80, 255)),
                     patch: Some(patch_of([80, 80, 80], Some([80, 80, 80]))),
@@ -7907,6 +8141,7 @@ mod tests {
                 ed.ui.tool = crate::editor::Tool::Eyedropper;
                 ed.cursor = glam::Vec2::new(at.x, at.y);
                 ed.loupe = Some(crate::loupe::Loupe {
+                    turn: umber_core::Turn::NONE,
                     at: glam::Vec2::new(at.x, at.y),
                     taken: taken.map(|[r, g, b]| umber_core::Color::from_srgb_u8(r, g, b, 255)),
                     patch: held,
@@ -8137,6 +8372,7 @@ mod tests {
         ed.camera = umber_core::Camera {
             zoom: ppp,
             center: glam::Vec2::new(doc.x as f32 * 0.5 + 0.37, doc.y as f32 * 0.5 + 0.21),
+            turn: umber_core::Turn::NONE,
         };
         ed.selection = Some(std::sync::Arc::new(
             umber_core::selection::Selection::from_rings(rings, doc).expect("a selection"),
@@ -8329,9 +8565,16 @@ mod tests {
     /// that differed by a scale or a pivot would show.
     #[test]
     fn the_lines_land_where_the_marquee_does() {
+        for degrees in [0.0, 30.0, 90.0, 215.0] {
+            lines_land_where_the_marquee_does(umber_core::Turn::from_degrees(degrees));
+        }
+    }
+
+    fn lines_land_where_the_marquee_does(turn: umber_core::Turn) {
         let palette = Palette::of(ThemeKind::Graphite);
         let ppp = 1.5;
         let mut ed = editor_with_selection(MARQUEE_DOC, vec![MARQUEE_RING.to_vec()], ppp);
+        ed.camera.turn = turn;
         match ed
             .plan_path_from_selection(umber_core::PathRole::Cut)
             .expect("no refusal")
@@ -8347,7 +8590,7 @@ mod tests {
             }
         }
         let mut seen = None;
-        frame_at(&palette, vec2(320.0, 220.0), ppp, |ui| {
+        frame_at(&palette, vec2(360.0, 320.0), ppp, |ui| {
             let rect = ui.max_rect();
             super::vector_paths(ui.painter(), &palette, &mut ed, rect);
             super::selection_outline(ui, &palette, &mut ed, rect);
@@ -8363,6 +8606,17 @@ mod tests {
             &drawn.points[drawn.lines[0].points.clone()],
             ed.selection_screen.as_slice(),
             "the cut line and its marquee disagree about where the rectangle is"
+        );
+        // And both are where the picture is, since two that ignored a turn
+        // would agree.
+        let pivot = glam::Vec2::new(rect.center().x, rect.center().y) * ppp;
+        let corner = ed.camera.doc_to_screen(MARQUEE_RING[1], pivot) / ppp;
+        assert!(
+            ed.selection_screen
+                .iter()
+                .any(|at| (glam::Vec2::new(at.x, at.y) - corner).length() < 0.01),
+            "no corner of the marquee at {corner:?}: {:?}",
+            ed.selection_screen
         );
     }
 
@@ -8416,6 +8670,7 @@ mod tests {
         ed.camera = umber_core::Camera {
             zoom: 0.2,
             center: glam::Vec2::new(500.37, 500.21),
+            turn: umber_core::Turn::NONE,
         };
         ed
     }
@@ -8527,6 +8782,295 @@ mod tests {
                 .any(|r| (r.width() - 11.81).abs() < 0.1 && (r.height() - 11.81).abs() < 0.1),
             "no filled mark is the square's 11.81 points; drew {filled:?}"
         );
+    }
+
+    /// A quarter turn leaves the marks' rectangles rectangles, the right way
+    /// round, and any other angle turns them: five fills in the accent whichever
+    /// it is, each with its corners where the camera puts the model's.
+    #[test]
+    fn the_marks_overlay_turns_with_the_page() {
+        let palette = Palette::of(ThemeKind::Graphite);
+        for degrees in [0.0, 30.0, 90.0, 180.0, 270.0] {
+            let mut ed = editor_for_marks(true);
+            ed.camera.turn = umber_core::Turn::from_degrees(degrees);
+            let (shapes, view) = sheet_mark_shapes(&palette, &mut ed);
+            let per_mm = 1.0 / umber_core::sheet::mm_per_pixel(ed.doc.dpi);
+            let pivot = glam::Vec2::new(view.center().x, view.center().y);
+            let marks = umber_core::sheet::Marks::for_document(&ed.doc).expect("room");
+            let filled: Vec<Vec<egui::Pos2>> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Rect(r) if r.fill == palette.accent => {
+                        assert!(r.rect.is_positive(), "{degrees}: {:?}", r.rect);
+                        Some(vec![
+                            r.rect.left_top(),
+                            r.rect.right_top(),
+                            r.rect.right_bottom(),
+                            r.rect.left_bottom(),
+                        ])
+                    }
+                    egui::Shape::Path(s) if s.fill == palette.accent => Some(s.points.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(filled.len(), 5, "at {degrees}");
+            for (drawn, fill) in filled.iter().zip(marks.fills()) {
+                let (lo, hi) = (fill.min * per_mm, fill.max * per_mm);
+                for doc in [lo, glam::Vec2::new(hi.x, lo.y), hi] {
+                    let want = ed.camera.doc_to_screen(doc, pivot);
+                    assert!(
+                        drawn
+                            .iter()
+                            .any(|at| (glam::Vec2::new(at.x, at.y) - want).length() < 0.5),
+                        "at {degrees} no corner at {want:?}; drew {drawn:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The selection strip stands clear of the whole marquee, which under a turn
+    /// is not the box through two of its corners. At 135 degrees those two are
+    /// level with each other and the marquee reaches a long way above them.
+    #[test]
+    fn the_selection_strip_stands_clear_of_a_turned_marquee() {
+        let palette = Palette::of(ThemeKind::Graphite);
+        for degrees in [0.0, 45.0, 90.0, 135.0, 225.0, 315.0] {
+            let ring = [
+                glam::Vec2::new(120.0, 80.0),
+                glam::Vec2::new(180.0, 80.0),
+                glam::Vec2::new(180.0, 140.0),
+                glam::Vec2::new(120.0, 140.0),
+            ];
+            let mut ed = editor_with_selection(MARQUEE_DOC, vec![ring.to_vec()], 1.0);
+            ed.camera.turn = umber_core::Turn::from_degrees(degrees);
+            let mut seen = None;
+            frame_at(&palette, vec2(400.0, 300.0), 1.0, |ui| {
+                let rect = ui.max_rect();
+                let mut actions = UiActions::default();
+                super::selection_buttons(ui, &palette, &mut ed, rect, &mut actions);
+                seen = Some(rect);
+            });
+            let rect = seen.expect("the frame ran");
+            let pivot = glam::Vec2::new(rect.center().x, rect.center().y);
+            let top = ring
+                .iter()
+                .map(|at| ed.camera.doc_to_screen(*at, pivot).y)
+                .fold(f32::INFINITY, f32::min);
+            for button in ed.selection_buttons.iter().flatten() {
+                assert!(
+                    button.bottom() < top,
+                    "at {degrees}: {button:?} over a marquee that starts at {top}"
+                );
+                assert!(button.bottom() > top - 40.0, "at {degrees}: adrift");
+            }
+            assert!(ed.selection_buttons.iter().all(Option::is_some));
+        }
+    }
+
+    /// Dragging the bar along the bottom moves the picture sideways *on the
+    /// screen*, whichever way up the page is, and by nothing up or down.
+    #[test]
+    fn a_scrollbar_moves_the_picture_along_itself_under_a_turn() {
+        let palette = Palette::of(ThemeKind::Graphite);
+        for degrees in [0.0, 30.0, 90.0, 200.0] {
+            let mut ed = editor_with_selection(MARQUEE_DOC, vec![MARQUEE_RING.to_vec()], 1.0);
+            ed.camera.turn = umber_core::Turn::from_degrees(degrees);
+            let ctx = fresh_context(&palette);
+            let pivot = glam::Vec2::new(200.0, 150.0);
+            let mark = glam::Vec2::new(100.0, 60.0);
+            let before = ed.camera.doc_to_screen(mark, pivot);
+            let from = pos2(200.0, 300.0 - metrics::SCROLLBAR * 0.5);
+            for (at, press) in [
+                (from, false),
+                (from, true),
+                (from + vec2(-10.0, 0.0), false),
+                (from + vec2(-30.0, 0.0), false),
+            ] {
+                let mut events = vec![egui::Event::PointerMoved(at)];
+                if press {
+                    events.push(egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    let rect = ui.max_rect();
+                    super::canvas_scrollbars(ui, &palette, &mut ed, rect);
+                });
+            }
+            let moved = ed.camera.doc_to_screen(mark, pivot) - before;
+            assert!(moved.x > 10.0, "at {degrees}: {moved:?}");
+            assert!(moved.y.abs() < 0.01, "at {degrees}: {moved:?}");
+        }
+    }
+
+    /// The View menu's three rows each ask for their own command, and the one
+    /// with nothing to do is dead.
+    #[test]
+    fn the_view_menu_turns_the_view_and_resets_only_a_turned_one() {
+        let asked = |ed: &mut Editor, action: Action| {
+            let a = click_menu_row(Menu::View, ed, action.label());
+            (a.turn_left, a.turn_right, a.reset_turn)
+        };
+        let mut ed = Editor::default();
+        assert_eq!(asked(&mut ed, Action::RotateViewLeft), (true, false, false));
+        assert_eq!(
+            asked(&mut ed, Action::RotateViewRight),
+            (false, true, false)
+        );
+        assert_eq!(asked(&mut ed, Action::ResetRotation), (false, false, false));
+        ed.turn_by(15.0);
+        assert_eq!(asked(&mut ed, Action::ResetRotation), (false, false, true));
+    }
+
+    /// The status bar names the angle only where there is one, and a press on it
+    /// asks for the view upright.
+    #[test]
+    fn the_status_bar_shows_the_angle_while_there_is_one_and_resets_it() {
+        let palette = Palette::of(ThemeKind::Graphite);
+        let ctx = fresh_context(&palette);
+        let draw = |ed: &mut Editor, events: Vec<egui::Event>| {
+            let mut actions = UiActions::default();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 24.0))),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                super::status_bar(ui, &palette, ed, &mut actions);
+            });
+            let mut drawn = Vec::new();
+            for clipped in &output.shapes {
+                strings_in(&clipped.shape, &mut drawn);
+            }
+            (drawn, actions.reset_turn)
+        };
+        let mut ed = Editor::default();
+        draw(&mut ed, Vec::new());
+        let (upright, _) = draw(&mut ed, Vec::new());
+        assert!(!upright.iter().any(|d| d.text.contains('°')));
+
+        ed.turn_by(-37.5);
+        draw(&mut ed, Vec::new());
+        let (turned, _) = draw(&mut ed, Vec::new());
+        // The right-hand group's text is laid out to the right of its anchor,
+        // so a galley's own position is its right edge.
+        let angle = turned.iter().find(|d| d.text == "-37.5°");
+        let angle = angle.expect("the angle").rect;
+        let at = angle.left_center() - vec2(angle.width() * 0.5, 0.0);
+        let press = |pressed| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]
+        };
+        draw(&mut ed, press(true));
+        let (_, reset) = draw(&mut ed, press(false));
+        assert!(reset, "a press on the angle asked for nothing");
+    }
+
+    /// The angle is written over the canvas while a hand is turning it, and at
+    /// no other time.
+    #[test]
+    fn the_angle_is_over_the_canvas_only_while_a_hand_is_turning_it() {
+        let palette = Palette::of(ThemeKind::Graphite);
+        let ctx = fresh_context(&palette);
+        let written = |ed: &Editor| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                let rect = ui.max_rect();
+                super::turn_readout(ui.painter(), &palette, ed, rect);
+            });
+            let mut drawn = Vec::new();
+            for clipped in &output.shapes {
+                strings_in(&clipped.shape, &mut drawn);
+            }
+            drawn.into_iter().map(|d| d.text).collect::<Vec<_>>()
+        };
+        let mut ed = Editor::default();
+        ed.turn_by(45.0);
+        assert!(written(&ed).is_empty());
+        ed.interaction = crate::editor::Interaction::Rotating;
+        assert_eq!(written(&ed), ["45°"]);
+        ed.interaction = crate::editor::Interaction::Panning;
+        assert!(written(&ed).is_empty());
+    }
+
+    /// **The loupe turns with the canvas it reads.** One texel is red, two cells
+    /// right of the middle; with the page a quarter turn clockwise it is two
+    /// cells *below* the middle.
+    #[test]
+    fn the_loupes_block_turns_with_the_canvas() {
+        use crate::loupe;
+        let palette = Palette::of(ThemeKind::Graphite);
+        let cells = loupe::CELLS;
+        let m = cells / 2;
+        let red = egui::Color32::from_rgb(250, 0, 0);
+        let mut texels = vec![Some([20u8, 20, 20]); (cells * cells) as usize];
+        texels[(m * cells + m + 2) as usize] = Some([250, 0, 0]);
+        let patch = loupe::Patch::new(cells, texels).expect("a patch");
+        let red_at = |degrees: f32| {
+            let mut ed = Editor::default();
+            let at = glam::Vec2::new(200.0, 300.0);
+            ed.cursor = at;
+            ed.loupe = Some(loupe::Loupe {
+                turn: umber_core::Turn::from_degrees(degrees),
+                at,
+                taken: None,
+                patch: Some(patch.clone()),
+            });
+            let frame = frame_at(&palette, vec2(800.0, 600.0), 1.0, |ui| {
+                super::loupe_overlay(ui, &palette, &ed);
+            });
+            let mut seen = Vec::new();
+            for clipped in &frame {
+                if let egui::epaint::Primitive::Mesh(mesh) = &clipped.primitive {
+                    seen.extend(
+                        mesh.vertices
+                            .iter()
+                            .filter(|v| v.color == red)
+                            .map(|v| v.pos),
+                    );
+                }
+            }
+            assert!(!seen.is_empty(), "no red texel at {degrees}");
+            let centre = loupe::place(
+                at,
+                loupe::View {
+                    min: glam::Vec2::ZERO,
+                    max: glam::Vec2::new(800.0, 600.0),
+                },
+                loupe::OUTER,
+            )
+            .expect("room");
+            let middle = Rect::from_points(&seen).center();
+            glam::Vec2::new(middle.x, middle.y) - centre
+        };
+        let two = 2.0 * loupe::CELL;
+        for (degrees, want) in [
+            (0.0, glam::Vec2::new(two, 0.0)),
+            (90.0, glam::Vec2::new(0.0, two)),
+            (45.0, glam::Vec2::splat(two * 0.5f32.sqrt())),
+        ] {
+            let got = red_at(degrees);
+            assert!((got - want).length() < 0.6, "{degrees}: {got:?} {want:?}");
+        }
     }
 
     /// **A cut line never reaches the picture.** The export of a document with
@@ -9150,10 +9694,14 @@ mod tests {
         assert_eq!(frame(&mut ed), 2, "a moved hover kept the old mesh");
         ed.camera.center.x += 5.0;
         assert_eq!(frame(&mut ed), 3, "a camera move kept the old mesh");
+        ed.turn_by(10.0);
+        assert_eq!(frame(&mut ed), 4, "a turn kept the old mesh");
+        ed.reset_turn();
+        frame(&mut ed);
         ed.path_press(glam::Vec2::new(200.0, 60.0), false);
         ed.path_release(glam::Vec2::new(200.0, 60.0));
-        assert_eq!(frame(&mut ed), 4, "a new node kept the old mesh");
-        assert_eq!(frame(&mut ed), 4);
+        assert_eq!(frame(&mut ed), 6, "a new node kept the old mesh");
+        assert_eq!(frame(&mut ed), 6);
     }
 
     /// **A frame where nothing changed does no work that scales with the

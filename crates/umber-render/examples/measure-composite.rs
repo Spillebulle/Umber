@@ -603,7 +603,7 @@ struct ViewUniforms {
     scale: [f32; 2],
     offset: [f32; 2],
     doc_size: [f32; 2],
-    pivot: [f32; 2],
+    skew: [f32; 2],
     stroke_color: [f32; 4],
     backdrop: [f32; 4],
     background: [f32; 4],
@@ -620,8 +620,8 @@ struct ViewUniforms {
     /// that grew and a `ViewUniforms` that did not is a validation error at the
     /// first `create_bind_group` naming both sizes.
     minify: [f32; 2],
+    minify_by: f32,
     _pad0: f32,
-    _pad1: f32,
     layers: [[f32; 4]; MAX_DRAWS],
     extra: [[f32; 4]; MAX_DRAWS],
 }
@@ -636,7 +636,15 @@ fn view_uniforms(
     minify: bool,
 ) -> ViewUniforms {
     let scale = 1.0 / camera.zoom;
-    let offset = camera.center - pivot * scale;
+    // Exactly `CanvasRenderer::composite_over`'s map, turn and all.
+    let turn = camera.turn;
+    let across = turn.unrotate(Vec2::new(scale, 0.0));
+    let down = turn.unrotate(Vec2::new(0.0, scale));
+    let offset = camera.center - turn.unrotate(pivot * scale);
+    let minify_by = match minify {
+        true => (scale - 1.0).max(0.0),
+        false => 0.0,
+    };
     let mut packed = [[0.0f32; 4]; MAX_DRAWS];
     let mut extra = [[0.0f32; 4]; MAX_DRAWS];
     for i in 0..layers as usize {
@@ -655,10 +663,10 @@ fn view_uniforms(
         ];
     }
     ViewUniforms {
-        scale: [scale, scale],
+        scale: [across.x, down.y],
         offset: [offset.x, offset.y],
         doc_size: [doc.x as f32, doc.y as f32],
-        pivot: [pivot.x, pivot.y],
+        skew: [down.x, across.y],
         stroke_color: [0.0, 0.0, 0.0, 0.0],
         backdrop: [0.1, 0.1, 0.1, 1.0],
         background: [0.0, 0.0, 0.0, 0.0],
@@ -679,12 +687,9 @@ fn view_uniforms(
         // those priced the atlas against the dense slice, and a filter on one
         // side of that comparison would be pricing two changes at once.
         // `--minify` is what asks the other question.
-        minify: match minify {
-            true => [(scale - 1.0).max(0.0), (scale - 1.0).max(0.0)],
-            false => [0.0, 0.0],
-        },
+        minify: turn.unrotate(Vec2::new(minify_by, 0.0)).to_array(),
+        minify_by,
         _pad0: 0.0,
-        _pad1: 0.0,
         layers: packed,
         extra,
     }
@@ -1159,6 +1164,8 @@ struct Plan {
     repeat: usize,
     masks: bool,
     minify: bool,
+    /// Degrees the view is turned by, which prices a turned canvas.
+    turn: f32,
     choice: Choice,
 }
 
@@ -1216,6 +1223,7 @@ fn plan_from_args() -> Plan {
         repeat: 1,
         masks: false,
         minify: false,
+        turn: 0.0,
         choice: Choice::Best,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1239,6 +1247,7 @@ fn plan_from_args() -> Plan {
                 plan.minify = true;
                 ate = false;
             }
+            "--turn" => plan.turn = value.parse().unwrap_or(0.0),
             "--sizes" => plan.sizes = value.split(',').filter_map(parse_size).collect(),
             "--layers" => {
                 plan.layers = value
@@ -1670,6 +1679,7 @@ fn sweep_canvas(
             let camera = Camera {
                 center: Vec2::new(doc.x as f32 / 2.0, doc.y as f32 / 2.0),
                 zoom: z,
+                turn: umber_core::Turn::from_degrees(plan.turn),
             };
             let pivot = Vec2::new(plan.output.x as f32 / 2.0, plan.output.y as f32 / 2.0);
             for &residency in &Residency::ALL {
@@ -1832,6 +1842,7 @@ fn check_cameras(doc: UVec2, output: UVec2) -> Vec<(&'static str, Camera)> {
             Camera {
                 center: Vec2::new(w / 2.0 + 0.371, h / 2.0 + 0.629),
                 zoom: 1.0,
+                turn: umber_core::Turn::NONE,
             },
         ),
         (
@@ -1839,6 +1850,7 @@ fn check_cameras(doc: UVec2, output: UVec2) -> Vec<(&'static str, Camera)> {
             Camera {
                 center: pivot - inset - Vec2::new(0.25, 0.4),
                 zoom: 1.0,
+                turn: umber_core::Turn::NONE,
             },
         ),
         (
@@ -1846,6 +1858,7 @@ fn check_cameras(doc: UVec2, output: UVec2) -> Vec<(&'static str, Camera)> {
             Camera {
                 center: pivot + Vec2::new(w, h) - inset - Vec2::new(0.75, 0.6),
                 zoom: 1.0,
+                turn: umber_core::Turn::NONE,
             },
         ),
     ]

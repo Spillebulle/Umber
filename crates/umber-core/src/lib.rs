@@ -71,9 +71,10 @@ mod tip_table;
 pub mod trace;
 pub mod transform;
 pub mod vector;
+pub mod viewturn;
 
 pub use brush::{Brush, BrushMode, GrainPattern};
-pub use camera::{Camera, ScrollSpan};
+pub use camera::{Camera, ScrollSpan, Turn, Visible};
 // `canvassize` is deliberately not re-exported here. Its one consumer imports
 // the module, and a partial re-export would have to pick four of its ten public
 // items — claiming `Orientation`, a broad name, at a root that already carries

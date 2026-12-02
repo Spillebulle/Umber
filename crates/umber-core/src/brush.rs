@@ -163,6 +163,11 @@ pub struct Brush {
     pub dab_ratio: f32,
     /// Direction of the long axis in degrees, measured from the document's
     /// +x axis. Meaningless while `dab_ratio` is 1.0.
+    ///
+    /// The *document's*, so turning the view turns a fixed nib with the page:
+    /// the mark is the one this number describes however the page was held. A
+    /// nib fixed to the screen would make one brush leave different marks, and
+    /// nothing in the document would say which.
     pub dab_angle: f32,
     /// Whether the long axis turns to follow the stroke.
     ///
