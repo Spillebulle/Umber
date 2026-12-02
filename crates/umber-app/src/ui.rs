@@ -2576,7 +2576,8 @@ fn menu_bar(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &mut UiAct
                             .color(p.text_dim),
                     )
                     .on_hover_text(
-                        "Frames a second, the last time Umber drew without a pause.                          Time spent waiting for you is not counted.",
+                        "Frames a second, the last time Umber drew without a pause. \
+                         Time spent waiting for you is not counted.",
                     );
                 }
                 // Android has no Ctrl+Z, and two taps in a menu is not undo to

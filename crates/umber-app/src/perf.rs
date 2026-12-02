@@ -250,10 +250,11 @@ impl Rate {
 /// one to the next is what a frame costs.
 ///
 /// Handling the events that piled up behind a slow frame takes a little while,
-/// hence a tenth of that frame; the four milliseconds are for a fast one. What
-/// that can let through of a real sleep is therefore never more than it says.
+/// hence a tenth of that frame; the millisecond is for a fast one. Any more and
+/// a fast machine woken by every report of a 125 Hz mouse reads as 125 frames a
+/// second, which is the mouse.
 fn straight_after(gap: Duration, before: Duration) -> bool {
-    gap <= Duration::from_millis(4).max(before / 10)
+    gap <= Duration::from_millis(1).max(before / 10)
 }
 
 // ---------------------------------------------------------------------------
@@ -553,9 +554,13 @@ pub enum Hand {
     Down(u64),
     /// And that one coming up.
     Up(u64),
-    /// A key going down that is not a modifier. Its release does
-    /// nothing anywhere, so it is not [`Hand::Up`].
+    /// A key going down that is not a modifier.
     Key,
+    /// The same key said again because it is still down.
+    Again,
+    /// A key coming up. Never swallowed: something may have been held by it
+    /// since before the run.
+    KeyUp,
     /// Moves, wheels and gestures, which are neither.
     Other,
     /// The window is going, or the keyboard has. Never swallowed.
@@ -586,6 +591,9 @@ pub struct Perf {
     /// as well, and that release is the interface's. Swallowed, it would leave
     /// a finger down for ever.
     held: Vec<u64>,
+    /// The key that ended a run is still down, and repeating. Its repeats are
+    /// the run's as the rest of a press is.
+    key_held: bool,
     pub report: Option<Report>,
     /// Why the last run has no report.
     pub stopped: Option<Stop>,
@@ -674,11 +682,20 @@ impl Perf {
     /// done on the glass may reach it: every press ends the run, and what is
     /// left of that press goes with it.
     pub fn input(&mut self, hand: Hand) -> bool {
+        match hand {
+            Hand::Key => self.key_held = self.running(),
+            Hand::Again if self.running() => self.key_held = true,
+            Hand::KeyUp | Hand::Leaving => self.key_held = false,
+            _ => {}
+        }
+        if hand == Hand::Again {
+            return self.key_held;
+        }
         if !self.running() && self.held.is_empty() {
             return false;
         }
         match hand {
-            Hand::Not => false,
+            Hand::Not | Hand::KeyUp | Hand::Again => false,
             Hand::Leaving => {
                 self.held.clear();
                 self.stop(Stop::Away);
@@ -820,10 +837,12 @@ impl Perf {
 
     /// The chip finished frame `serial`, which was submitted at `submitted`.
     ///
-    /// In the order they were submitted, which is the order it finishes them.
+    /// To be told in the order they were submitted, which is the order it
+    /// finishes them. The moment is when somebody noticed, so it is never let
+    /// go back behind the frame before.
     pub fn finished(&mut self, serial: u64, submitted: Instant, finished: Instant) {
         let began = self.gpu_free.map_or(submitted, |free| free.max(submitted));
-        self.gpu_free = Some(finished);
+        self.gpu_free = Some(self.gpu_free.map_or(finished, |free| free.max(finished)));
         if let Some(frame) = self.frames.get_mut(serial) {
             frame.gpu = Some(millis(finished.saturating_duration_since(began)));
         }
@@ -1155,6 +1174,10 @@ pub(crate) mod tests {
         for _ in 0..40 {
             draw(&mut perf, 245.0, 5.0);
         }
+        // Nor does a mouse that speaks 125 times a second.
+        for _ in 0..200 {
+            draw(&mut perf, 3.0, 5.0);
+        }
         assert_eq!(perf.per_second(), None, "nothing was drawn without a pause");
 
         // A drag on the same machine is the machine.
@@ -1174,6 +1197,48 @@ pub(crate) mod tests {
         }
         let slow = perf.per_second().unwrap();
         assert!((slow - 3.8).abs() < 0.1, "read {slow}");
+    }
+
+    /// A key held down says itself thirty times a second, and the run it ended
+    /// is over by the second one.
+    #[test]
+    fn the_key_that_ends_a_run_does_nothing_else_until_it_is_let_go() {
+        let mut perf = Perf::default();
+        perf.start();
+        assert!(perf.input(Hand::Key));
+        assert!(!perf.running());
+        assert!(perf.input(Hand::Again));
+        assert!(perf.input(Hand::Again));
+        assert!(!perf.input(Hand::Other), "the mouse is not the key");
+        assert!(!perf.input(Hand::KeyUp), "a release always lands");
+        assert!(!perf.input(Hand::Again));
+
+        // Another key is the artist's, though the first is still down.
+        perf.start();
+        assert!(perf.input(Hand::Key));
+        assert!(!perf.input(Hand::Key));
+        assert!(!perf.input(Hand::Again));
+
+        // One held since before the run does not end it, and does not come
+        // back to life when something else does.
+        perf.start();
+        assert!(perf.input(Hand::Again));
+        assert!(perf.running());
+        perf.stop(Stop::Changed);
+        assert!(perf.input(Hand::Again));
+        assert!(!perf.input(Hand::Leaving));
+        assert!(!perf.input(Hand::Again));
+    }
+
+    /// Two frames noticed the wrong way round cost what they cost, and the one
+    /// after them is not charged for the time between.
+    #[test]
+    fn the_chip_is_never_free_earlier_than_it_was() {
+        let base = Instant::now();
+        let mut perf = Perf::default();
+        perf.finished(0, base, at(base, 20.0));
+        perf.finished(1, base, at(base, 10.0));
+        assert_eq!(perf.gpu_free, Some(at(base, 20.0)));
     }
 
     #[test]
@@ -1334,6 +1399,8 @@ pub(crate) mod tests {
             Hand::Down(1),
             Hand::Up(1),
             Hand::Key,
+            Hand::Again,
+            Hand::KeyUp,
             Hand::Other,
             Hand::Leaving,
         ] {

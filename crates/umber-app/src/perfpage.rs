@@ -622,6 +622,16 @@ mod tests {
             ed.interaction = doing;
             assert_eq!(ed.measure_busy(), Some(Busy::Drawing), "{doing:?}");
         }
+        ed.interaction = Interaction::Idle;
+        assert_eq!(ed.measure_busy(), None);
+        ed.brush_resize = Some(crate::editor::BrushResize::new(
+            glam::Vec2::ZERO,
+            20.0,
+            1.0,
+            false,
+            true,
+        ));
+        assert_eq!(ed.measure_busy(), Some(Busy::Drawing));
     }
 
     /// The page and the strip, to be looked at. Writes to `target/performance`.

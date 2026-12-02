@@ -4169,13 +4169,14 @@ impl Editor {
             // Not `touches`, which holds the finger on the button as well.
             || self.drawing_touch.is_some()
             || self.pinch.is_some()
+            || self.brush_resize.is_some()
         {
             Some(Busy::Drawing)
         } else if self.float.is_some() {
             Some(Busy::Transform)
         } else if self.loading.is_some() {
             Some(Busy::Opening)
-        } else if self.autosave.capturing() {
+        } else if self.autosave.capturing() || self.autosave.writing() {
             Some(Busy::Saving)
         } else {
             None

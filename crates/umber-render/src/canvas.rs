@@ -4710,13 +4710,24 @@ impl CanvasRenderer {
     pub fn atlas_invariant(&self) -> Result<(), String> {
         use std::collections::HashMap;
         let mut owner: HashMap<u32, String> = HashMap::new();
+        // A cell past the page's own tiles is one the composite would read off
+        // the end of the texture. `unchecked_composite` leans on there being
+        // none.
+        let inside = |entry: Entry| {
+            let (x, y) = entry.cell();
+            entry.page() < self.layers.pages
+                && x < self.layers.grid.tiles.x
+                && y < self.layers.grid.tiles.y
+        };
         for slot in 0..MAX_SLOTS as u32 {
             for (tile, entry) in self.layers.backed(slot) {
-                if entry.page() >= self.layers.pages {
+                if !inside(entry) {
                     return Err(format!(
-                        "slot {slot} tile {tile:?} names page {} of {}",
+                        "slot {slot} tile {tile:?} names cell {:?} of page {}, outside {} page(s) of {}",
+                        entry.cell(),
                         entry.page(),
-                        self.layers.pages
+                        self.layers.pages,
+                        self.layers.grid.tiles
                     ));
                 }
                 if let Some(held) = owner.insert(entry.0, format!("slot {slot} tile {tile:?}")) {
@@ -4728,6 +4739,9 @@ impl CanvasRenderer {
             }
         }
         for cell in &self.layers.free {
+            if !inside(*cell) {
+                return Err(format!("free cell {:?} is outside its page", cell.cell()));
+            }
             if let Some(held) = owner.insert(cell.0, "the free list".into()) {
                 return Err(format!(
                     "{held} holds atlas cell {:?}, which is also free",

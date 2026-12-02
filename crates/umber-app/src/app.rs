@@ -4698,8 +4698,8 @@ impl UmberApp {
         // How this frame is to be drawn, which outside a measurement is always
         // `Plan::SHIPPED`: see `perf`. What the chip has finished is handed over
         // first, because a run closes a row on the frame that begins.
-        if let Some(clock) = &gfx.gpu_clock {
-            for done in clock.finished() {
+        if let Some(clock) = &mut gfx.gpu_clock {
+            while let Some(done) = clock.finished() {
                 self.editor
                     .perf
                     .finished(done.serial, done.submitted, done.at);
@@ -5199,7 +5199,7 @@ impl UmberApp {
         } else if gfx.gpu_clock.is_none() {
             gfx.gpu_clock = GpuClock::start(&gfx.gpu.device);
         }
-        if let Some(clock) = &gfx.gpu_clock {
+        if let Some(clock) = &mut gfx.gpu_clock {
             clock.note(&gfx.gpu.queue, self.editor.perf.frames.next(), marks.last());
         }
         surface_texture.present();
@@ -6604,7 +6604,9 @@ impl UmberApp {
                 self.modifiers = m.state();
                 let alt = self.modifiers.alt_key();
                 if alt != was_alt {
-                    self.set_brush_resize(alt && !ui_has_pointer);
+                    // Not over a measurement: see `Perf::input`.
+                    let measuring = self.editor.perf.running();
+                    self.set_brush_resize(alt && !ui_has_pointer && !measuring);
                 }
             }
 
@@ -7311,6 +7313,10 @@ impl ApplicationHandler<Wake> for UmberApp {
 
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.surface = None;
+            // Nothing is drawn until the window is back, so nothing would put
+            // this away, and it asks the chip two thousand times a second while
+            // a frame is out.
+            gfx.gpu_clock = None;
         }
         self.repaint_at = None;
     }
@@ -7387,10 +7393,10 @@ fn key_hand(key: PhysicalKey, pressed: bool, repeat: bool) -> perf::Hand {
         )
     );
     match (pressed, modifier) {
-        // Held since before the run, so it is not somebody asking it to stop.
-        (true, false) if repeat => Hand::Other,
+        (_, true) => Hand::Not,
+        (true, false) if repeat => Hand::Again,
         (true, false) => Hand::Key,
-        _ => Hand::Not,
+        (false, false) => Hand::KeyUp,
     }
 }
 
@@ -8127,8 +8133,9 @@ mod tests {
 
         let key = |code, pressed, repeat| key_hand(PhysicalKey::Code(code), pressed, repeat);
         assert_eq!(key(KeyCode::Escape, true, false), Hand::Key);
-        assert_eq!(key(KeyCode::Escape, true, true), Hand::Other);
-        assert_eq!(key(KeyCode::Escape, false, false), Hand::Not);
+        assert_eq!(key(KeyCode::Escape, true, true), Hand::Again);
+        assert_eq!(key(KeyCode::Escape, false, false), Hand::KeyUp);
+        assert_eq!(key(KeyCode::AltLeft, false, false), Hand::Not);
         assert_eq!(key(KeyCode::ShiftLeft, true, false), Hand::Not);
 
         for leaving in [
