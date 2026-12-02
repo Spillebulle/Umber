@@ -8469,9 +8469,16 @@ mod tests {
     /// that differed by a scale or a pivot would show.
     #[test]
     fn the_lines_land_where_the_marquee_does() {
+        for degrees in [0.0, 30.0, 90.0, 215.0] {
+            lines_land_where_the_marquee_does(umber_core::Turn::from_degrees(degrees));
+        }
+    }
+
+    fn lines_land_where_the_marquee_does(turn: umber_core::Turn) {
         let palette = Palette::of(ThemeKind::Graphite);
         let ppp = 1.5;
         let mut ed = editor_with_selection(MARQUEE_DOC, vec![MARQUEE_RING.to_vec()], ppp);
+        ed.camera.turn = turn;
         match ed
             .plan_path_from_selection(umber_core::PathRole::Cut)
             .expect("no refusal")
@@ -8487,7 +8494,7 @@ mod tests {
             }
         }
         let mut seen = None;
-        frame_at(&palette, vec2(320.0, 220.0), ppp, |ui| {
+        frame_at(&palette, vec2(360.0, 320.0), ppp, |ui| {
             let rect = ui.max_rect();
             super::vector_paths(ui.painter(), &palette, &mut ed, rect);
             super::selection_outline(ui, &palette, &mut ed, rect);
@@ -8503,6 +8510,17 @@ mod tests {
             &drawn.points[drawn.lines[0].points.clone()],
             ed.selection_screen.as_slice(),
             "the cut line and its marquee disagree about where the rectangle is"
+        );
+        // And both are where the picture is, since two that ignored a turn
+        // would agree.
+        let pivot = glam::Vec2::new(rect.center().x, rect.center().y) * ppp;
+        let corner = ed.camera.doc_to_screen(MARQUEE_RING[1], pivot) / ppp;
+        assert!(
+            ed.selection_screen
+                .iter()
+                .any(|at| (glam::Vec2::new(at.x, at.y) - corner).length() < 0.01),
+            "no corner of the marquee at {corner:?}: {:?}",
+            ed.selection_screen
         );
     }
 
@@ -8668,6 +8686,295 @@ mod tests {
                 .any(|r| (r.width() - 11.81).abs() < 0.1 && (r.height() - 11.81).abs() < 0.1),
             "no filled mark is the square's 11.81 points; drew {filled:?}"
         );
+    }
+
+    /// A quarter turn leaves the marks' rectangles rectangles, the right way
+    /// round, and any other angle turns them: five fills in the accent whichever
+    /// it is, each with its corners where the camera puts the model's.
+    #[test]
+    fn the_marks_overlay_turns_with_the_page() {
+        let palette = Palette::of(ThemeKind::Graphite);
+        for degrees in [0.0, 30.0, 90.0, 180.0, 270.0] {
+            let mut ed = editor_for_marks(true);
+            ed.camera.turn = umber_core::Turn::from_degrees(degrees);
+            let (shapes, view) = sheet_mark_shapes(&palette, &mut ed);
+            let per_mm = 1.0 / umber_core::sheet::mm_per_pixel(ed.doc.dpi);
+            let pivot = glam::Vec2::new(view.center().x, view.center().y);
+            let marks = umber_core::sheet::Marks::for_document(&ed.doc).expect("room");
+            let filled: Vec<Vec<egui::Pos2>> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Rect(r) if r.fill == palette.accent => {
+                        assert!(r.rect.is_positive(), "{degrees}: {:?}", r.rect);
+                        Some(vec![
+                            r.rect.left_top(),
+                            r.rect.right_top(),
+                            r.rect.right_bottom(),
+                            r.rect.left_bottom(),
+                        ])
+                    }
+                    egui::Shape::Path(s) if s.fill == palette.accent => Some(s.points.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(filled.len(), 5, "at {degrees}");
+            for (drawn, fill) in filled.iter().zip(marks.fills()) {
+                let (lo, hi) = (fill.min * per_mm, fill.max * per_mm);
+                for doc in [lo, glam::Vec2::new(hi.x, lo.y), hi] {
+                    let want = ed.camera.doc_to_screen(doc, pivot);
+                    assert!(
+                        drawn
+                            .iter()
+                            .any(|at| (glam::Vec2::new(at.x, at.y) - want).length() < 0.5),
+                        "at {degrees} no corner at {want:?}; drew {drawn:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The selection strip stands clear of the whole marquee, which under a turn
+    /// is not the box through two of its corners. At 135 degrees those two are
+    /// level with each other and the marquee reaches a long way above them.
+    #[test]
+    fn the_selection_strip_stands_clear_of_a_turned_marquee() {
+        let palette = Palette::of(ThemeKind::Graphite);
+        for degrees in [0.0, 45.0, 90.0, 135.0, 225.0, 315.0] {
+            let ring = [
+                glam::Vec2::new(120.0, 80.0),
+                glam::Vec2::new(180.0, 80.0),
+                glam::Vec2::new(180.0, 140.0),
+                glam::Vec2::new(120.0, 140.0),
+            ];
+            let mut ed = editor_with_selection(MARQUEE_DOC, vec![ring.to_vec()], 1.0);
+            ed.camera.turn = umber_core::Turn::from_degrees(degrees);
+            let mut seen = None;
+            frame_at(&palette, vec2(400.0, 300.0), 1.0, |ui| {
+                let rect = ui.max_rect();
+                let mut actions = UiActions::default();
+                super::selection_buttons(ui, &palette, &mut ed, rect, &mut actions);
+                seen = Some(rect);
+            });
+            let rect = seen.expect("the frame ran");
+            let pivot = glam::Vec2::new(rect.center().x, rect.center().y);
+            let top = ring
+                .iter()
+                .map(|at| ed.camera.doc_to_screen(*at, pivot).y)
+                .fold(f32::INFINITY, f32::min);
+            for button in ed.selection_buttons.iter().flatten() {
+                assert!(
+                    button.bottom() < top,
+                    "at {degrees}: {button:?} over a marquee that starts at {top}"
+                );
+                assert!(button.bottom() > top - 40.0, "at {degrees}: adrift");
+            }
+            assert!(ed.selection_buttons.iter().all(Option::is_some));
+        }
+    }
+
+    /// Dragging the bar along the bottom moves the picture sideways *on the
+    /// screen*, whichever way up the page is, and by nothing up or down.
+    #[test]
+    fn a_scrollbar_moves_the_picture_along_itself_under_a_turn() {
+        let palette = Palette::of(ThemeKind::Graphite);
+        for degrees in [0.0, 30.0, 90.0, 200.0] {
+            let mut ed = editor_with_selection(MARQUEE_DOC, vec![MARQUEE_RING.to_vec()], 1.0);
+            ed.camera.turn = umber_core::Turn::from_degrees(degrees);
+            let ctx = fresh_context(&palette);
+            let pivot = glam::Vec2::new(200.0, 150.0);
+            let mark = glam::Vec2::new(100.0, 60.0);
+            let before = ed.camera.doc_to_screen(mark, pivot);
+            let from = pos2(200.0, 300.0 - metrics::SCROLLBAR * 0.5);
+            for (at, press) in [
+                (from, false),
+                (from, true),
+                (from + vec2(-10.0, 0.0), false),
+                (from + vec2(-30.0, 0.0), false),
+            ] {
+                let mut events = vec![egui::Event::PointerMoved(at)];
+                if press {
+                    events.push(egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    let rect = ui.max_rect();
+                    super::canvas_scrollbars(ui, &palette, &mut ed, rect);
+                });
+            }
+            let moved = ed.camera.doc_to_screen(mark, pivot) - before;
+            assert!(moved.x > 10.0, "at {degrees}: {moved:?}");
+            assert!(moved.y.abs() < 0.01, "at {degrees}: {moved:?}");
+        }
+    }
+
+    /// The View menu's three rows each ask for their own command, and the one
+    /// with nothing to do is dead.
+    #[test]
+    fn the_view_menu_turns_the_view_and_resets_only_a_turned_one() {
+        let asked = |ed: &mut Editor, action: Action| {
+            let a = click_menu_row(Menu::View, ed, action.label());
+            (a.turn_left, a.turn_right, a.reset_turn)
+        };
+        let mut ed = Editor::default();
+        assert_eq!(asked(&mut ed, Action::RotateViewLeft), (true, false, false));
+        assert_eq!(
+            asked(&mut ed, Action::RotateViewRight),
+            (false, true, false)
+        );
+        assert_eq!(asked(&mut ed, Action::ResetRotation), (false, false, false));
+        ed.turn_by(15.0);
+        assert_eq!(asked(&mut ed, Action::ResetRotation), (false, false, true));
+    }
+
+    /// The status bar names the angle only where there is one, and a press on it
+    /// asks for the view upright.
+    #[test]
+    fn the_status_bar_shows_the_angle_while_there_is_one_and_resets_it() {
+        let palette = Palette::of(ThemeKind::Graphite);
+        let ctx = fresh_context(&palette);
+        let draw = |ed: &mut Editor, events: Vec<egui::Event>| {
+            let mut actions = UiActions::default();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 24.0))),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                super::status_bar(ui, &palette, ed, &mut actions);
+            });
+            let mut drawn = Vec::new();
+            for clipped in &output.shapes {
+                strings_in(&clipped.shape, &mut drawn);
+            }
+            (drawn, actions.reset_turn)
+        };
+        let mut ed = Editor::default();
+        draw(&mut ed, Vec::new());
+        let (upright, _) = draw(&mut ed, Vec::new());
+        assert!(!upright.iter().any(|d| d.text.contains('°')));
+
+        ed.turn_by(-37.5);
+        draw(&mut ed, Vec::new());
+        let (turned, _) = draw(&mut ed, Vec::new());
+        // The right-hand group's text is laid out to the right of its anchor,
+        // so a galley's own position is its right edge.
+        let angle = turned.iter().find(|d| d.text == "-37.5°");
+        let angle = angle.expect("the angle").rect;
+        let at = angle.left_center() - vec2(angle.width() * 0.5, 0.0);
+        let press = |pressed| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]
+        };
+        draw(&mut ed, press(true));
+        let (_, reset) = draw(&mut ed, press(false));
+        assert!(reset, "a press on the angle asked for nothing");
+    }
+
+    /// The angle is written over the canvas while a hand is turning it, and at
+    /// no other time.
+    #[test]
+    fn the_angle_is_over_the_canvas_only_while_a_hand_is_turning_it() {
+        let palette = Palette::of(ThemeKind::Graphite);
+        let ctx = fresh_context(&palette);
+        let written = |ed: &Editor| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                let rect = ui.max_rect();
+                super::turn_readout(ui.painter(), &palette, ed, rect);
+            });
+            let mut drawn = Vec::new();
+            for clipped in &output.shapes {
+                strings_in(&clipped.shape, &mut drawn);
+            }
+            drawn.into_iter().map(|d| d.text).collect::<Vec<_>>()
+        };
+        let mut ed = Editor::default();
+        ed.turn_by(45.0);
+        assert!(written(&ed).is_empty());
+        ed.interaction = crate::editor::Interaction::Rotating;
+        assert_eq!(written(&ed), ["45°"]);
+        ed.interaction = crate::editor::Interaction::Panning;
+        assert!(written(&ed).is_empty());
+    }
+
+    /// **The loupe turns with the canvas it reads.** One texel is red, two cells
+    /// right of the middle; with the page a quarter turn clockwise it is two
+    /// cells *below* the middle.
+    #[test]
+    fn the_loupes_block_turns_with_the_canvas() {
+        use crate::loupe;
+        let palette = Palette::of(ThemeKind::Graphite);
+        let cells = loupe::CELLS;
+        let m = cells / 2;
+        let red = egui::Color32::from_rgb(250, 0, 0);
+        let mut texels = vec![Some([20u8, 20, 20]); (cells * cells) as usize];
+        texels[(m * cells + m + 2) as usize] = Some([250, 0, 0]);
+        let patch = loupe::Patch::new(cells, texels).expect("a patch");
+        let red_at = |degrees: f32| {
+            let mut ed = Editor::default();
+            let at = glam::Vec2::new(200.0, 300.0);
+            ed.cursor = at;
+            ed.loupe = Some(loupe::Loupe {
+                turn: umber_core::Turn::from_degrees(degrees),
+                at,
+                taken: None,
+                patch: Some(patch.clone()),
+            });
+            let frame = frame_at(&palette, vec2(800.0, 600.0), 1.0, |ui| {
+                super::loupe_overlay(ui, &palette, &ed);
+            });
+            let mut seen = Vec::new();
+            for clipped in &frame {
+                if let egui::epaint::Primitive::Mesh(mesh) = &clipped.primitive {
+                    seen.extend(
+                        mesh.vertices
+                            .iter()
+                            .filter(|v| v.color == red)
+                            .map(|v| v.pos),
+                    );
+                }
+            }
+            assert!(!seen.is_empty(), "no red texel at {degrees}");
+            let centre = loupe::place(
+                at,
+                loupe::View {
+                    min: glam::Vec2::ZERO,
+                    max: glam::Vec2::new(800.0, 600.0),
+                },
+                loupe::OUTER,
+            )
+            .expect("room");
+            let middle = Rect::from_points(&seen).center();
+            glam::Vec2::new(middle.x, middle.y) - centre
+        };
+        let two = 2.0 * loupe::CELL;
+        for (degrees, want) in [
+            (0.0, glam::Vec2::new(two, 0.0)),
+            (90.0, glam::Vec2::new(0.0, two)),
+            (45.0, glam::Vec2::splat(two * 0.5f32.sqrt())),
+        ] {
+            let got = red_at(degrees);
+            assert!((got - want).length() < 0.6, "{degrees}: {got:?} {want:?}");
+        }
     }
 
     /// **A cut line never reaches the picture.** The export of a document with

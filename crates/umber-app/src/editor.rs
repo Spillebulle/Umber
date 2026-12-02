@@ -6878,6 +6878,111 @@ mod tests {
         assert!(!ed.path_nodes_shown());
     }
 
+    /// A turn alone moves what is in view, so the cached answer may not outlive
+    /// it. The line runs across a view far wider than it is tall; stood on end,
+    /// less of it shows than the cap.
+    #[test]
+    fn the_cached_node_count_follows_a_turn() {
+        let mut ed = with_paths(vec![long_line(6000)]);
+        ed.path_tool.mode = crate::pathtool::PathMode::Edit;
+        ed.canvas_size = Vec2::new(2400.0, 1200.0);
+        ed.camera.zoom = 1.0;
+        ed.camera.center = Vec2::new(3000.0, 10.0);
+        path_tap(&mut ed, Vec2::new(3000.5, 10.0));
+        assert!(!ed.path_nodes_shown(), "2400 of them across the view");
+        ed.turn_by(90.0);
+        assert!(ed.path_nodes_shown(), "1200 of them down it");
+        // At a slant the box round the view in the document holds more than the
+        // cap, and the view itself does not.
+        ed.turn_by(-45.0);
+        assert!(ed.path_nodes_shown(), "about 1700 across it at a slant");
+        ed.reset_turn();
+        assert!(!ed.path_nodes_shown());
+    }
+
+    /// Two fingers through the map they live in, the way events arrive: one
+    /// finger at a time.
+    fn two_fingers(ed: &mut Editor, ids: (u64, u64), at: [(Vec2, Vec2); 2]) {
+        ed.touches.insert(ids.0, at[0].0);
+        ed.touches.insert(ids.1, at[0].1);
+        ed.pinched();
+        for step in 1..=40 {
+            let t = step as f32 / 40.0;
+            ed.touches.insert(ids.0, at[0].0.lerp(at[1].0, t));
+            ed.pinched();
+            ed.touches.insert(ids.1, at[0].1.lerp(at[1].1, t));
+            ed.pinched();
+        }
+    }
+
+    /// **Two fingers pan, zoom and turn together, and what was between them
+    /// stays there.** Forty rounds, because the failure this is for is a map
+    /// handing the pair over the other way round between two events: half a
+    /// turn in one step, and a coin toss on any one round.
+    #[test]
+    fn two_fingers_carry_the_canvas_with_them() {
+        for round in 0..40u64 {
+            let mut ed = windowed();
+            let pivot = ed.canvas_pivot;
+            let before = ed.camera;
+            let (a, b) = (Vec2::new(200.0, 300.0), Vec2::new(400.0, 300.0));
+            let held = ed.screen_to_doc((a + b) * 0.5);
+            // Out to half as far again, round by thirty degrees, and moved.
+            let mid = Vec2::new(340.0, 280.0);
+            let arm = Vec2::from_angle(30f32.to_radians()) * 150.0;
+            two_fingers(
+                &mut ed,
+                (round * 7 + 3, round * 13 + 1),
+                [(a, b), (mid - arm, mid + arm)],
+            );
+            let turned = ed.camera.turn.degrees();
+            let want = 30.0 - umber_core::viewturn::DEAD_ANGLE;
+            assert!(turned > want - 0.1 && turned < want + 5.1, "{turned}");
+            assert!((ed.camera.zoom / before.zoom - 1.5).abs() < 0.01);
+            let now = ed.camera.doc_to_screen(held, pivot);
+            assert!((now - mid).length() < 1.0, "{now:?} against {mid:?}");
+            assert!(ed.turning_view());
+        }
+    }
+
+    /// A third finger stops the gesture, and the pair that is left begins a new
+    /// one rather than leaping from where the last pair was.
+    #[test]
+    fn a_third_finger_ends_the_gesture_and_a_new_pair_begins_one() {
+        let mut ed = windowed();
+        let (a, b) = (Vec2::new(200.0, 300.0), Vec2::new(400.0, 300.0));
+        two_fingers(&mut ed, (1, 2), [(a, b), (a, b)]);
+        let before = ed.camera;
+        ed.touches.insert(3, Vec2::new(600.0, 90.0));
+        ed.pinched();
+        assert!(ed.pinch.is_none());
+        ed.touches.remove(&1);
+        ed.pinched();
+        let place = |c: Camera| (c.center, c.zoom, c.turn);
+        assert_eq!(
+            place(ed.camera),
+            place(before),
+            "the new pair had not moved"
+        );
+        assert!(!ed.turning_view());
+    }
+
+    /// A key turns about the middle of the canvas region and comes back exactly.
+    #[test]
+    fn the_rotate_commands_keep_the_middle_of_the_view() {
+        let mut ed = windowed();
+        let pivot = ed.canvas_pivot;
+        let middle = ed.screen_to_doc(pivot);
+        ed.turn_by(15.0);
+        ed.turn_by(15.0);
+        assert_eq!(ed.camera.turn.degrees(), 30.0);
+        assert!((ed.screen_to_doc(pivot) - middle).length() < 1e-3);
+        ed.reset_turn();
+        assert!(ed.camera.turn.is_none());
+        assert!((ed.screen_to_doc(pivot) - middle).length() < 1e-3);
+        assert!(!ed.turning_view(), "a key is not a hand");
+    }
+
     #[test]
     fn a_second_path_appends_to_that_layer_as_edit_paths() {
         let mut ed = path_editor();

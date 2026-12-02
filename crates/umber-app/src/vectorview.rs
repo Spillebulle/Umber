@@ -808,6 +808,52 @@ mod tests {
         );
     }
 
+    /// A turn is a camera move, and what it moves is worked out from all four
+    /// corners of a path's box.
+    ///
+    /// The path is two sides of a right angle about its own box's middle, put so
+    /// that after half a right angle of turn the box's first and last corner are
+    /// both above the view and the corner the path turns at is inside it.
+    #[test]
+    fn a_turn_rebuilds_the_lines_and_culls_by_every_corner() {
+        let (mut s, at) = stack_with_a_cut();
+        let mut view = VectorView::default();
+        count(&mut view, &s, &camera());
+        let built = view.flattened();
+        let mut turned = camera();
+        turned.turn = umber_core::Turn::from_degrees(90.0);
+        let drawn = view.lines(doc(), &s, &turned, VIEW, 1.0);
+        let on_end = &drawn.points[drawn.lines[0].points.clone()];
+        assert_eq!(on_end[0].x, on_end[1].x, "a level line stood on its end");
+        assert_eq!(view.flattened(), built + 1, "a turn reused the old lines");
+
+        // Down the left and along the bottom of a box whose bottom left corner
+        // is the middle of the view. Turned by 135 degrees that corner is the
+        // only one in the view, and the top left and bottom right lie level with
+        // each other a long way off, as do the corners a two-point box reads.
+        let mid = camera().center;
+        let (lo, hi) = (mid - Vec2::new(0.0, 900.0), mid + Vec2::new(900.0, 0.0));
+        s.set_vector(
+            at,
+            record(vec![Path {
+                role: PathRole::Cut,
+                closed: false,
+                nodes: vec![Node::corner(lo), Node::corner(mid), Node::corner(hi)],
+                ink: None,
+            }]),
+        )
+        .expect("legal");
+        for degrees in [0.0, 45.0, -45.0, 135.0, -135.0, 20.0, 180.0] {
+            turned.turn = umber_core::Turn::from_degrees(degrees);
+            assert!(
+                count(&mut view, &s, &turned) > 0,
+                "lines meeting in the middle of the view were culled at {degrees}"
+            );
+        }
+        turned.center = mid + Vec2::new(-900.0, 900.0);
+        assert_eq!(count(&mut view, &s, &turned), 0);
+    }
+
     #[test]
     fn a_path_off_screen_is_culled_and_a_huge_one_is_clipped() {
         let mut s = LayerStack::new();
