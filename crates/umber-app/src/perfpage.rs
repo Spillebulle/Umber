@@ -430,10 +430,11 @@ mod tests {
         ] {
             assert!(place(&out, said).is_some(), "{said:?} is not all on it");
         }
-        // The figures themselves, each on the line its configuration is.
+        // The figures themselves, each on the line its configuration is and
+        // under the heading that says what it is.
         for row in &report.rows {
             let name = place(&out, row.config.label()).unwrap();
-            let figures: Vec<String> = out
+            let figures: Vec<(String, f32)> = out
                 .shapes
                 .iter()
                 .filter_map(|c| match &c.shape {
@@ -441,19 +442,23 @@ mod tests {
                         if (t.visual_bounding_rect().center().y - name.center().y).abs() < 6.0
                             && t.pos.x > name.right() =>
                     {
-                        Some(t.galley.text().to_owned())
+                        Some((t.galley.text().to_owned(), t.visual_bounding_rect().right()))
                     }
                     _ => None,
                 })
                 .collect();
-            for figure in [
-                perf::rate(row.per_second),
-                perf::ms(row.cpu.median),
-                perf::ms(row.gpu.unwrap().median),
+            for (heading, figure) in [
+                ("Frames a second", perf::rate(row.per_second)),
+                ("CPU ms", perf::ms(row.cpu.median)),
+                ("GPU ms", perf::ms(row.gpu.unwrap().median)),
+                ("Worst ms", perf::ms(row.total.worst)),
             ] {
+                let edge = place(&out, heading).unwrap().right();
                 assert!(
-                    figures.contains(&figure),
-                    "{:?} does not show {figure}: {figures:?}",
+                    figures
+                        .iter()
+                        .any(|(said, right)| *said == figure && (right - edge).abs() < 3.0),
+                    "{:?} does not show {figure} under {heading}, at {edge}: {figures:?}",
                     row.config
                 );
             }
