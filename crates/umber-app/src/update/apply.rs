@@ -198,7 +198,7 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 ///
 /// The last part of the path is `UmberActivity.java`'s to know as well: its
 /// provider gives out files from here and from nowhere else.
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 fn package_dir() -> PathBuf {
     std::env::temp_dir().join("updates")
 }

@@ -6813,6 +6813,13 @@ impl UmberApp {
                         self.editor.pinch = None;
                     }
                 }
+                // winit passes on no hover from Android, so once the last
+                // contact is gone nothing is over the canvas to mark, and
+                // nothing will come to say so. The dot would stand where the
+                // finger left, on top of the mark it had just made.
+                if cfg!(target_os = "android") && self.editor.touches.is_empty() {
+                    self.editor.pen_pointer = false;
+                }
                 if let Some(g) = self.gfx.as_ref() {
                     g.window.request_redraw();
                 }
