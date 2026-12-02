@@ -3000,7 +3000,7 @@ checksum = "bc7d623258602320d5c55d1bc22793b57daff0ec7efc270ea7d55ce1d5f5471c"
 
 [[package]]
 name = "umber-app"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "ab_glyph_rasterizer",
  "android_logger",
@@ -3012,6 +3012,7 @@ dependencies = [
  "env_logger",
  "flate2",
  "glam",
+ "jni",
  "libc",
  "log",
  "png",
@@ -3033,7 +3034,7 @@ dependencies = [
 
 [[package]]
 name = "umber-core"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "ab_glyph_rasterizer",
  "bytemuck",
@@ -3054,7 +3055,7 @@ dependencies = [
 
 [[package]]
 name = "umber-desktop"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "env_logger",
  "log",
@@ -3065,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "umber-render"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "bytemuck",
  "glam",
@@ -3078,7 +3079,7 @@ dependencies = [
 
 [[package]]
 name = "umber-shellext"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "log",
  "umber-core",

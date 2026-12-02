@@ -147,6 +147,19 @@ if ($DryRun) {
     exit 0
 }
 
+# The Android package is signed by the workflow, which refuses a tag without
+# the key. Asked here, because a tag is spent by then.
+if (Get-Command gh -ErrorAction SilentlyContinue) {
+    Step 'looking for the Android signing key'
+    $secrets = gh secret list --json name --jq '.[].name'
+    if ($LASTEXITCODE -ne 0) { Fail 'could not list the repository secrets' }
+    foreach ($s in 'ANDROID_KEYSTORE_BASE64', 'ANDROID_KEYSTORE_PASSWORD') {
+        if ($secrets -notcontains $s) {
+            Fail "the repository has no $s secret, so the Android package cannot be signed. See docs/mobile.md."
+        }
+    }
+}
+
 Step "pushing $branch"
 git push origin $branch
 if ($LASTEXITCODE -ne 0) { Fail 'pushing the branch failed' }

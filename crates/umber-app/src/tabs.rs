@@ -219,7 +219,7 @@ fn paint_tab(
     let mut tip = format!("{} · {} × {}", tab.title, size.x, size.y);
     if let Some(path) = &tab.path {
         tip.push('\n');
-        tip.push_str(&path.display().to_string());
+        tip.push_str(&crate::filedialog::shown(path));
     }
     if tab.modified {
         tip.push_str(if tab.path.is_some() {
@@ -728,7 +728,7 @@ pub fn notice(root: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
                 });
 
             ui.add_space(12.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            actions_row(ui, |ui| {
                 if button(ui, p, "Close", true) {
                     dismiss = true;
                 }
@@ -834,6 +834,20 @@ impl FitModal for egui::Modal {
                 .inner
         })
     }
+}
+
+/// The strip of buttons at the foot of a dialog, laid out right to left so the
+/// action that carries the dialog lands rightmost.
+///
+/// Wrapped in a `horizontal`, and that is not decoration: a bare
+/// `right_to_left` layout with a centred cross axis takes the *whole* of the
+/// height its `Ui` has left. Inside [`FitModal::show_fitted`] that is the height
+/// of the window, so the notice, About and the first-run question were each
+/// stretched to it with their buttons floating in the middle.
+pub(crate) fn actions_row(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), body);
+    });
 }
 
 /// How tall a modal's content may be in a window `window` points tall, where
@@ -970,6 +984,58 @@ mod tests {
         assert!((rect.height() - (200.0 + frame)).abs() < 1.0, "{rect:?}");
         // No gutter for a bar that is not there.
         assert!((rect.width() - (300.0 + frame)).abs() < 1.0, "{rect:?}");
+    }
+
+    /// How tall a modal drawn by `draw` comes out in a window 1400 points tall.
+    fn drawn_height(id: &str, mut draw: impl FnMut(&mut egui::Ui, &Palette)) -> f32 {
+        let ctx = egui::Context::default();
+        let p = Palette::of(crate::theme::ThemeKind::Graphite);
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx, &p);
+        for _ in 0..3 {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600.0, 1400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| draw(ui, &p),
+            );
+        }
+        ctx.memory(|m| m.area_rect(egui::Id::new(id)))
+            .unwrap_or_else(|| panic!("{id} was not drawn"))
+            .height()
+    }
+
+    /// **A short dialog is short**, whatever the height of the window.
+    ///
+    /// A strip of buttons laid out without a `horizontal` round it takes all
+    /// the height there is, and `show_fitted` offers the window's. Measured off
+    /// the dialogs themselves, because the rule is a call each of them makes.
+    #[test]
+    fn no_short_dialog_is_stretched_to_the_height_of_the_window() {
+        let mut ed = Editor::default();
+        ed.notice = Some(Notice {
+            title: "Something happened".to_owned(),
+            lines: vec!["One line about it.".to_owned()],
+        });
+        let notice = drawn_height("import-notice", |ui, p| super::notice(ui, p, &mut ed));
+        assert!(notice < 200.0, "the notice is {notice} tall");
+
+        let mut ed = Editor::default();
+        ed.updates.notice_seen = false;
+        let first = drawn_height("update-first-run", |ui, p| {
+            crate::about::show(ui, p, &mut ed)
+        });
+        assert!(first < 260.0, "the first-run question is {first} tall");
+
+        let mut ed = Editor::default();
+        ed.updates.notice_seen = true;
+        ed.ui.about_open = true;
+        let about = drawn_height("about", |ui, p| crate::about::show(ui, p, &mut ed));
+        assert!(about < 560.0, "About is {about} tall");
     }
 
     #[test]

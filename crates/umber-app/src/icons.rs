@@ -361,6 +361,10 @@ pub enum Icon {
     /// Lucide `pen-tool`: a nib over a curve with its anchor, which is the mark
     /// every vector program gives its bezier pen and what the Path tool is.
     PenTool,
+    /// Lucide `undo-2`.
+    Undo,
+    /// Lucide `redo-2`.
+    Redo,
 }
 
 /// Where a mark's geometry comes from.
@@ -412,7 +416,7 @@ impl Icon {
     /// Hand-written and therefore checkable rather than self-evident: a test
     /// indexes it from an exhaustive match, so a variant added without a row
     /// here is a compile error rather than an icon nothing ever looks at.
-    pub const ALL: [Self; 56] = [
+    pub const ALL: [Self; 58] = [
         Self::Brush,
         Self::Eraser,
         Self::Select,
@@ -469,6 +473,8 @@ impl Icon {
         Self::SelectPolygon,
         Self::Spline,
         Self::PenTool,
+        Self::Undo,
+        Self::Redo,
     ];
 
     /// The icon's elements, copied from Lucide 1.34.0 unchanged.
@@ -982,6 +988,16 @@ impl Icon {
                 },
                 Node::Path("M5 17A12 12 0 0 1 17 5"),
             ]),
+            // undo-2
+            Self::Undo => Art::Lucide(&[
+                Node::Path("M9 14 4 9l5-5"),
+                Node::Path("M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5 5.5 5.5 0 0 1-5.5 5.5H11"),
+            ]),
+            // redo-2
+            Self::Redo => Art::Lucide(&[
+                Node::Path("m15 14 5-5-5-5"),
+                Node::Path("M20 9H9.5A5.5 5.5 0 0 0 4 14.5 5.5 5.5 0 0 0 9.5 20H13"),
+            ]),
             // pen-tool, as published on lucide-icons/lucide's main: the arc
             // flags are packed against the next number (`00-2.756`), which
             // `lucide::Lexer::flag` reads.
@@ -1231,6 +1247,8 @@ mod tests {
                 Icon::SelectPolygon => 53,
                 Icon::Spline => 54,
                 Icon::PenTool => 55,
+                Icon::Undo => 56,
+                Icon::Redo => 57,
             }
         };
         for icon in Icon::ALL {

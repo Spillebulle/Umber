@@ -252,6 +252,9 @@ static CONTEXT: Mutex<Context> = Mutex::new(Context::empty());
 /// while nothing has changed. The drawing path allocates nothing.
 static DOCUMENTS_MARK: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// The thread [`install_hook`] was called on. See there.
+static EVENT_LOOP: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+
 /// Set once the hook has begun a report, so a second panic — the one that
 /// arrives while the first is unwinding — cannot start another.
 static REPORTING: AtomicBool = AtomicBool::new(false);
@@ -331,7 +334,12 @@ fn lock() -> std::sync::MutexGuard<'static, Context> {
 // ---------------------------------------------------------------------------
 
 /// Install the panic hook. Call once, as early in `main` as possible.
+///
+/// The thread that calls this is the one whose panic means Umber stopped. By
+/// identity and not by the name `main`, which Android's event loop does not
+/// have: Java starts that thread, so Rust knows no name for it at all.
 pub fn install_hook() {
+    let _ = EVENT_LOOP.set(std::thread::current().id());
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // First, and unconditionally. Everything below is an addition to what a
@@ -345,7 +353,7 @@ pub fn install_hook() {
 fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
     let thread = std::thread::current();
     let name = thread.name().unwrap_or("<unnamed>");
-    if name != "main" {
+    if EVENT_LOOP.get() != Some(&thread.id()) {
         // A worker died. The application is still running, so a box saying it
         // has stopped would be false. The chained hook has already said so on
         // stderr, which is the honest amount of noise for this.
@@ -444,6 +452,12 @@ fn report_path() -> Option<PathBuf> {
 /// stdio is inherited on purpose: the child's own `RUST_LOG` output belongs in
 /// the same terminal as the message that has just been printed there.
 fn spawn_reporter(path: &Path) {
+    // Android starts activities, not executables, and the process that has just
+    // crashed is in no state to ask it for one. The report is on disk, and what
+    // was being painted is offered back at the next start.
+    if cfg!(target_os = "android") {
+        return;
+    }
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {

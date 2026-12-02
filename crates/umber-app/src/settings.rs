@@ -592,7 +592,10 @@ fn general_pane(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &mut U
     );
 
     ui.add_space(16.0);
-    fonts_section(ui, p, ed);
+    // Android's picker answers with files and never with a folder to read.
+    if cfg!(not(target_os = "android")) {
+        fonts_section(ui, p, ed);
+    }
 
     ui.add_space(16.0);
     undo_section(ui, p, ed);
@@ -679,9 +682,7 @@ fn fonts_section(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
         if controls::text_button(ui, p, "Choose…", false, true)
             .on_hover_text("Pick a directory of fonts to read beside the machine's own")
             .clicked()
-            && let Some(folder) = rfd::FileDialog::new()
-                .set_title("Choose a folder of fonts")
-                .pick_folder()
+            && let Some(folder) = crate::filedialog::pick_folder("Choose a folder of fonts")
         {
             prefs::set_font_folder(ed, Some(folder));
             prefs::mark_dirty();
@@ -1221,9 +1222,10 @@ fn autosave_section(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &m
         )
         .on_hover_text(where_they_go.as_str());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if controls::text_button(ui, p, "Open the folder", false, true)
-                .on_hover_text("Show Umber's autosave folder in the file manager.")
-                .clicked()
+            if autosave::CAN_REVEAL
+                && controls::text_button(ui, p, "Open the folder", false, true)
+                    .on_hover_text("Show Umber's autosave folder in the file manager.")
+                    .clicked()
             {
                 actions.reveal_autosaves = true;
             }
@@ -2661,7 +2663,7 @@ fn export_theme(state: &mut Themes, ed: &mut Editor) {
     let (Some(library), Some(theme)) = (state.library().cloned(), ed.custom_theme.clone()) else {
         return;
     };
-    let Some(path) = rfd::FileDialog::new()
+    let Some(path) = crate::filedialog::FileDialog::new()
         .set_title("Export theme")
         .add_filter("Umber theme", &[themelib::EXTENSION])
         // The *id*, not the display name: an id is already a filename, and a
@@ -2672,7 +2674,11 @@ fn export_theme(state: &mut Themes, ed: &mut Editor) {
     else {
         return;
     };
-    if let Err(e) = library.export(&theme.id, &path) {
+    if let Err(e) = library
+        .export(&theme.id, &path)
+        .map_err(|e| e.to_string())
+        .and_then(|()| crate::filedialog::deliver(&path))
+    {
         ed.notice = Some(Notice {
             title: "Could not export the theme".to_owned(),
             lines: vec![e.to_string()],
@@ -2681,7 +2687,7 @@ fn export_theme(state: &mut Themes, ed: &mut Editor) {
 }
 
 fn import_theme(state: &mut Themes, ed: &mut Editor) {
-    let Some(paths) = rfd::FileDialog::new()
+    let Some(paths) = crate::filedialog::FileDialog::new()
         .set_title("Import themes")
         .add_filter("Umber theme", &[themelib::EXTENSION])
         .pick_files()
@@ -2714,7 +2720,7 @@ fn import_theme(state: &mut Themes, ed: &mut Editor) {
                     lines.push(format!(
                         "{}: {skipped} line(s) could not be read, so those colours \
                          came from the theme it names as its base.",
-                        path.display()
+                        crate::filedialog::shown(path)
                     ));
                 }
                 added = Some(id);
@@ -2725,7 +2731,7 @@ fn import_theme(state: &mut Themes, ed: &mut Editor) {
                 // that filled part way through a batch would otherwise repeat
                 // one identical sentence with nothing to say which file it was
                 // about.
-                lines.push(format!("{}: {e}", path.display()));
+                lines.push(format!("{}: {e}", crate::filedialog::shown(path)));
             }
         }
     }
@@ -3514,7 +3520,7 @@ enum KeymapRequest {
 /// temp-and-rename; what it saves is a keymap rather than a document, but the
 /// guarantee wanted is exactly the one that function is.
 fn export_keymap(bindings: &[shortcuts::Binding], ed: &mut Editor) {
-    let Some(path) = rfd::FileDialog::new()
+    let Some(path) = crate::filedialog::FileDialog::new()
         .set_title("Export shortcuts")
         .add_filter("Umber keymap", &[shortcuts::KEYMAP_EXTENSION])
         .set_file_name(format!("umber.{}", shortcuts::KEYMAP_EXTENSION))
@@ -3523,7 +3529,10 @@ fn export_keymap(bindings: &[shortcuts::Binding], ed: &mut Editor) {
         return;
     };
     let keymap = shortcuts::to_keymap(bindings);
-    if let Err(e) = umber_core::docformat::write_encoded(&path, keymap.as_bytes()) {
+    if let Err(e) = umber_core::docformat::write_encoded(&path, keymap.as_bytes())
+        .map_err(|e| e.to_string())
+        .and_then(|()| crate::filedialog::deliver(&path))
+    {
         ed.notice = Some(Notice {
             title: "Could not export the shortcuts".to_owned(),
             lines: vec![e.to_string()],
@@ -3539,7 +3548,7 @@ fn export_keymap(bindings: &[shortcuts::Binding], ed: &mut Editor) {
 /// say so**, and the one thing that is not a loss but still has to be said is a
 /// key the file has given to two commands.
 fn import_keymap(over: &[shortcuts::Binding], ed: &mut Editor) -> Option<Vec<shortcuts::Binding>> {
-    let path = rfd::FileDialog::new()
+    let path = crate::filedialog::FileDialog::new()
         .set_title("Import shortcuts")
         .add_filter("Umber keymap", &[shortcuts::KEYMAP_EXTENSION])
         .pick_file()?;
@@ -3548,7 +3557,7 @@ fn import_keymap(over: &[shortcuts::Binding], ed: &mut Editor) -> Option<Vec<sho
         Err(e) => {
             ed.notice = Some(Notice {
                 title: "Could not import the shortcuts".to_owned(),
-                lines: vec![format!("{}: {e}", path.display())],
+                lines: vec![format!("{}: {e}", crate::filedialog::shown(&path))],
             });
             return None;
         }
@@ -3558,7 +3567,7 @@ fn import_keymap(over: &[shortcuts::Binding], ed: &mut Editor) -> Option<Vec<sho
             title: "Could not import the shortcuts".to_owned(),
             lines: vec![format!(
                 "{} names no command Umber knows, so it is not a keymap.",
-                path.display()
+                crate::filedialog::shown(&path)
             )],
         });
         return None;

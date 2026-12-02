@@ -167,9 +167,16 @@ impl Splash {
     /// Never fails: if softbuffer will not attach, the splash simply does
     /// nothing from here on.
     pub fn new(window: Arc<Window>, palette: Palette) -> Self {
-        let context = softbuffer::Context::new(window.clone())
-            .inspect_err(|e| log::debug!("no software surface for the splash: {e}"))
-            .ok();
+        // Not on Android. A window drawn to from the CPU belongs to the CPU
+        // from then on, and Vulkan is refused it a moment later. The system
+        // shows a launch screen of its own there.
+        let context = if cfg!(target_os = "android") {
+            None
+        } else {
+            softbuffer::Context::new(window.clone())
+                .inspect_err(|e| log::debug!("no software surface for the splash: {e}"))
+                .ok()
+        };
         let surface = context
             .as_ref()
             .and_then(|c| softbuffer::Surface::new(c, window.clone()).ok());

@@ -1,0 +1,16 @@
+// The Android package. `build.sh` beside this file is the way in: it builds the
+// Rust library first and tells this where it went.
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = 'umber'
+include ':app'

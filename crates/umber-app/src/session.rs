@@ -161,16 +161,6 @@ impl Tab {
     pub fn parked_size(&self) -> Option<UVec2> {
         self.parked.as_ref().map(|s| s.doc.size)
     }
-
-    /// Everything needed to rebuild this document's GPU storage: the document
-    /// — which carries its canvas size *and* its background — and how many
-    /// texture-array slices its layers occupy. `None` for the active tab, as
-    /// [`Tab::parked_size`].
-    pub fn parked_storage(&self) -> Option<(Document, u32)> {
-        self.parked
-            .as_ref()
-            .map(|s| (s.doc, s.layers.slot_capacity_needed()))
-    }
 }
 
 /// Every open document, and which of them is being edited.
@@ -319,7 +309,12 @@ impl Session {
     /// `live` is the state of the document being left behind; it is parked in
     /// the tab it belongs to. The new tab becomes active with no parked state
     /// of its own, which is the invariant the module docs describe.
+    ///
+    /// `path` is kept only where it names a file Umber could write. A document
+    /// read out of a `.psd` or a `.png` has none of its own: Save asks, and the
+    /// autosave, which overwrites without asking, has nothing to overwrite.
     pub fn open(&mut self, title: String, path: Option<PathBuf>, live: DocumentState) -> DocId {
+        let path = path.filter(|p| umber_core::docformat::is_named_as_document(p));
         self.park_active(live);
         let id = self.mint_id();
         self.tabs.push(Tab {
@@ -459,37 +454,6 @@ mod tests {
     }
 
     #[test]
-    fn a_parked_document_reports_the_slots_its_layers_occupy() {
-        // The resume path rebuilds every document's GPU storage from this, and
-        // a renderer starts with room for only a handful of slices. Reporting
-        // the size alone left a deep stack pointing at slices the texture array
-        // did not have — which the commit and undo paths would have handed
-        // straight to wgpu.
-        let mut deep = state(8);
-        for _ in 0..6 {
-            deep.layers.add().expect("under the layer cap");
-        }
-        let wanted = deep.layers.slot_capacity_needed();
-        assert!(
-            wanted > 4,
-            "the test needs more layers than a fresh renderer"
-        );
-
-        let mut session = Session::default();
-        session.open("second".into(), None, deep);
-
-        assert_eq!(
-            session.tabs()[0].parked_storage(),
-            Some((Document::new(8, 8), wanted)),
-        );
-        assert_eq!(
-            session.active_tab().parked_storage(),
-            None,
-            "the live document's storage is the caller's own",
-        );
-    }
-
-    #[test]
     fn switching_moves_state_between_tabs_without_touching_the_rest() {
         let mut session = Session::default();
         session.open("second".into(), None, state(8));
@@ -553,6 +517,19 @@ mod tests {
         session.open(name, None, state(8));
         session.remove(1).unwrap();
         assert_eq!(session.next_untitled_title(), "Untitled 3");
+    }
+
+    /// Umber reads five formats and writes one. A document that kept the path of
+    /// a `.psd` would have it overwritten by the first autosave.
+    #[test]
+    fn only_a_file_umber_writes_is_a_documents_own() {
+        for ext in umber_core::docimport::supported_extensions() {
+            let mut session = Session::default();
+            let path = PathBuf::from(format!("/work/hands.{ext}"));
+            session.open(format!("hands.{ext}"), Some(path.clone()), state(8));
+            let kept = (*ext == "ora").then_some(path);
+            assert_eq!(session.active_tab().path, kept, "{ext}");
+        }
     }
 
     #[test]

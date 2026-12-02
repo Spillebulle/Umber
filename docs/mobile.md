@@ -1,12 +1,11 @@
 # Mobile
 
-Umber is a desktop application that has been written as though it might one day
-not be. `umber-app` builds as a `cdylib`, `android_main` exists, device limits
-are `downlevel_defaults`, `suspended()` drops the surface and keeps the editor,
-and `resumed` rebuilds storage for every open document because Android's window
-dies when the app is backgrounded. None of it has ever been built. None of it
-has ever been run. This document is the research that says what building it
-would actually cost, in two halves that turn out to be almost unrelated:
+**Android is built now, from 0.1.14, and section 0 is what was built and how to
+release it.** Sections 2 to 6 are the research that came before it. They are
+kept for the reasons they give, and where they disagree with section 0 they are
+out of date. iPadOS is still only researched.
+
+The research was in two halves that turned out to be almost unrelated:
 
 - **Android**, where the cost is engineering — a build system, a storage layer,
   a stylus that reaches winit only partly, and a set of desktop assumptions that
@@ -23,6 +22,107 @@ with a date. Anything not checked says so.
 **Checked on 3 August 2026.** Apple's and Google's terms move; the crate
 versions move faster. Re-read section 6 before quoting a price and section 2
 before quoting a tool.
+
+---
+
+## 0. Android, as built
+
+An `.apk` on the GitHub release, arm64, Android 9 and newer, that updates itself
+from later releases. Not on Google Play.
+
+`packaging/android/` is a small Gradle project round `libumber_app.so`:
+
+| File | What it does |
+|---|---|
+| `build.sh` | Compiles the library with `cargo-ndk`, packages it, checks the signature |
+| `check.sh` | Holds the Rust and Java names to each other. Needs no SDK and runs on every push |
+| `UmberActivity.java` | The file pickers, the browser and the installer, which only Java can ask for |
+| `UpdateProvider.java` | Lets Android's installer read the one downloaded package |
+| `release-key.sha256` | The fingerprint every release has to carry |
+
+On the Rust side it is `android.rs` (the calls into Java) and `filedialog.rs`
+(one `FileDialog`, which is `rfd` everywhere else).
+
+### 0.1 Building one
+
+```sh
+sh packaging/android/build.sh arm64-v8a dist    # a phone or a tablet
+sh packaging/android/build.sh x86_64 dist       # the emulator
+```
+
+The header of the script says what it needs. Without the release key the package
+is signed with the machine's own debug key, which installs and runs and must
+never be released.
+
+### 0.2 The signing key
+
+Android installs an update only over a copy signed with the same key. **A lost
+key means nobody who has Umber on Android can ever update it again**, and they
+would have to uninstall it, which deletes what it kept. So the key is not in the
+repository, it is backed up somewhere other than one computer, and it is never
+replaced.
+
+The workflow reads it from two repository secrets:
+
+```sh
+base64 -w0 umber-release.jks | gh secret set ANDROID_KEYSTORE_BASE64
+gh secret set ANDROID_KEYSTORE_PASSWORD < password.txt
+```
+
+The store is PKCS12 and the key's alias is `umber`. A tag without the secrets is
+refused by `build.sh`, and `tools/release.*` look for them before they push one.
+
+### 0.3 Files
+
+Android has no paths. Its picker answers with an address only a
+`ContentResolver` can read, so a picked file is copied into Umber's own storage
+and that copy is what the rest of the code opens, saves and autosaves. **A write
+to it is not finished until `filedialog::deliver` has sent it back** to the file
+the artist chose. Every caller of a save dialog does, before it says it worked.
+
+### 0.4 Being ended
+
+Android may end an application it has put in the background, and says nothing.
+So `suspended` saves every unsaved document there and then, by the autosave's own
+route, for at most a second and a half, because Java's interface thread is
+waiting. The same happens before a picker goes up, which is another application
+and blocks the thread that would have saved. What was never saved to a file is
+offered back on the next start. It is the autosave, so it does nothing where the
+artist has switched that off, and a floating transform or a path being drawn is
+not in it. The
+device, the layers and a floating transform survive the window going; only the
+surface is dropped.
+
+An update is started by saving in the same way. Android's question about it lies
+over the window without putting Umber in the background, and answering it ends
+the process.
+
+### 0.5 What is different in the interface
+
+- Undo and redo are two buttons at the right of the menu bar, since there is no
+  Ctrl+Z.
+- Back does what Escape does, and with nothing to close it does nothing.
+- Nothing offers to open a folder, and a document is shown by its name and not
+  its path.
+- There is no splash. Vulkan cannot have a window the splash has drawn on.
+
+### 0.6 What has been tried, and what has not
+
+Tried on an emulator, a 2560 by 1600 tablet with Android 15: painting, the
+menus, saving, opening, exporting, the on-screen keyboard, going to the
+background and back, being ended there and recovering, and an update from one
+version to the next through Android's own installer.
+
+**Not tried: any real device.** So nothing is known about a real pen, about
+pressure, about pinching, about how fast it is on a mobile GPU, or about a phone
+sized screen.
+
+Known limits, all of them winit's:
+
+- No palm rejection, no tilt and no hover. A finger and a pen paint alike.
+- The on-screen keyboard gives key presses only, so a letter Android has no key
+  for, such as a Norwegian one, does not arrive.
+- The keyboard covers the lower half of the window without moving it.
 
 ---
 

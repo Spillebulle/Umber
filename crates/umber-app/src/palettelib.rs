@@ -1560,7 +1560,7 @@ fn import(state: &mut State, ed: &mut Editor) {
         .iter()
         .map(|format| format.extension())
         .collect();
-    let mut dialog = rfd::FileDialog::new()
+    let mut dialog = crate::filedialog::FileDialog::new()
         .set_title("Import palettes")
         .add_filter("Palettes", &every);
     for format in palimport::Format::ALL {
@@ -1626,7 +1626,7 @@ fn export(state: &mut State, ed: &mut Editor, id: &str) {
     let Some(palette) = library.get(id) else {
         return;
     };
-    let Some(path) = rfd::FileDialog::new()
+    let Some(path) = crate::filedialog::FileDialog::new()
         .set_title("Export palette")
         .add_filter("GIMP palette", &[GPL_EXTENSION])
         // The *id*, not the display name: an id is already a filename — see
@@ -1637,7 +1637,11 @@ fn export(state: &mut State, ed: &mut Editor, id: &str) {
     else {
         return;
     };
-    if let Err(e) = library.export(id, &path) {
+    if let Err(e) = library
+        .export(id, &path)
+        .map_err(|e| e.to_string())
+        .and_then(|()| crate::filedialog::deliver(&path))
+    {
         ed.notice = Some(Notice {
             title: "Could not export the palette".to_owned(),
             lines: vec![e.to_string()],
@@ -1809,7 +1813,9 @@ pub fn dialogs(root: &mut Ui, p: &Palette, ed: &mut Editor) {
                 }
                 if let Some(dir) = state.library().map(|library| library.dir().to_path_buf()) {
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                        folder_link(ui, p, &dir);
+                        if crate::autosave::CAN_REVEAL {
+                            folder_link(ui, p, &dir);
+                        }
                     });
                 }
             });

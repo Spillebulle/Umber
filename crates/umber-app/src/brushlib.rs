@@ -1525,7 +1525,7 @@ fn import(state: &mut State, ed: &mut Editor) {
     // Every extension `umber_core::brushimport::read_file` claims, in one
     // filter first so that a folder of mixed formats — which is what a brush
     // pack actually is — can be selected in one go.
-    let Some(paths) = rfd::FileDialog::new()
+    let Some(paths) = crate::filedialog::FileDialog::new()
         .set_title("Import brushes")
         .add_filter(
             "Brush files",
@@ -1934,7 +1934,7 @@ fn choose_tip(state: &mut State, ed: &mut Editor, name: &str) {
 ///
 /// Blocking, like every other file dialog in this module.
 fn import_tip(state: &mut State, ed: &mut Editor) {
-    let Some(path) = rfd::FileDialog::new()
+    let Some(path) = crate::filedialog::FileDialog::new()
         .set_title("Choose a picture for the brush tip")
         .add_filter(
             "Pictures",
@@ -1947,7 +1947,7 @@ fn import_tip(state: &mut State, ed: &mut Editor) {
     };
 
     let read = std::fs::read(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| format!("{}: {e}", crate::filedialog::shown(&path)))
         .and_then(|bytes| TipMask::from_picture(&bytes).map_err(|e| e.to_string()));
     match read {
         Ok((mask, reading)) => {
@@ -2956,7 +2956,7 @@ fn browser_footer(ui: &mut Ui, p: &Palette, ed: &Editor, state: &State) {
     let saved = ed.presets.len().saturating_sub(state.index.shipped);
     let path = state
         .dir()
-        .map_or_else(|| "nowhere".to_owned(), |path| path.display().to_string());
+        .map_or_else(|| "nowhere".to_owned(), crate::filedialog::shown_folder);
     ui.horizontal(|ui| {
         ui.add(
             egui::Label::new(

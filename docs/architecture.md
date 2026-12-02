@@ -28,7 +28,7 @@ evaluate.
 | Windows | D3D12 / Vulkan | Working; run interactively |
 | Linux | Vulkan | Builds and tests pass in CI; not yet run interactively |
 | macOS | Metal | Builds and tests pass in CI; not yet run interactively |
-| Android | Vulkan | Architecture is ready, build scaffolding is not written |
+| Android | Vulkan | Built and released; run in an emulator, not yet on a device |
 | iOS / iPadOS | Metal | Architecture is ready, build scaffolding is not written |
 
 **Linux** needs the usual windowing development headers. On Debian/Ubuntu:
@@ -262,7 +262,7 @@ Next, roughly in order:
   folder by hand.
 - **Vector layers, the rest of it.** Stage one is built: a layer that holds Cut and Plot paths, drawn as an overlay and never rasterised, made from a selection's outline. `docs/superpowers/specs/2026-11-25-vector-layers-design.md` is the design. Three projects are left, in order. **Drawing and editing paths** by hand: freehand, point by point and node editing, which is where hit testing and per-path undo arrive. **Tracing** a cut contour from artwork, with an offset, which is also where a combined selection's stair-stepped outline gets smoothed. **The machine**: registration marks and sending to a cutter or plotter. Brush-look **Ink** strokes that stay editable are reserved in the record and have no control and no renderer yet.
 - Tile-based sparse canvas storage, for very large and infinite canvases
-- Android and iOS build scaffolding
+- iOS build scaffolding, and Android on a real device (`docs/mobile.md`)
 - Native tablet pressure on desktop
 - **Ellipticity driven by an input.** Scatter, hardness and the dab's angle all
   respond to pressure or chance now; the dab's *ratio* still comes from a fixed

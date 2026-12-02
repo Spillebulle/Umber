@@ -1275,7 +1275,7 @@ fn footer(ui: &mut Ui, p: &Palette, ed: &mut Editor, state: &mut State, kind: Ki
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let path = brushlib::library(ui.ctx(), ed)
-                .map(|library| library.dir().display().to_string())
+                .map(|library| crate::filedialog::shown_folder(library.dir()))
                 .unwrap_or_else(|why| why);
             ui.add(egui::Label::new(RichText::new(&path).size(10.0).color(p.text_dim)).truncate())
                 .on_hover_text(path.as_str());
@@ -1294,7 +1294,7 @@ fn footer(ui: &mut Ui, p: &Palette, ed: &mut Editor, state: &mut State, kind: Ki
 ///
 /// Blocking, like every other file dialog in the interface.
 fn import(ctx: &egui::Context, ed: &mut Editor, state: &mut State, kind: Kind) {
-    let Some(path) = rfd::FileDialog::new()
+    let Some(path) = crate::filedialog::FileDialog::new()
         .set_title(match kind {
             Kind::Stamps => "Choose a picture to use as a stamp",
             Kind::Papers => "Choose a picture to use as a paper",
@@ -1317,7 +1317,10 @@ fn import(ctx: &egui::Context, ed: &mut Editor, state: &mut State, kind: Kind) {
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) => {
-            state.notice = Some(Notice::bad(format!("{}: {e}", path.display())));
+            state.notice = Some(Notice::bad(format!(
+                "{}: {e}",
+                crate::filedialog::shown(&path)
+            )));
             return;
         }
     };

@@ -108,6 +108,7 @@ const ASSETS: &[&str] = &[
     "umber-{v}-1.x86_64.rpm",
     "umber-{v}-1.aarch64.rpm",
     "umber-bin-{v}-1-x86_64.pkg.tar.zst",
+    "umber-{v}-android-arm64.apk",
     "Umber-{v}-x86_64.AppImage",
     "Umber-{v}-aarch64.AppImage",
     "umber-{v}-x86_64.flatpak",

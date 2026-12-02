@@ -752,6 +752,17 @@ pub fn open_in_browser(url: &str) {
         log::warn!("refusing to open {url}: not https");
         return;
     }
+    #[cfg(target_os = "android")]
+    if let Err(e) = crate::android::open_url(url) {
+        log::warn!("could not open {url}: {e}");
+    }
+    #[cfg(not(target_os = "android"))]
+    spawn_browser(url);
+}
+
+/// [`open_in_browser`] where a browser is a process to start.
+#[cfg(not(target_os = "android"))]
+fn spawn_browser(url: &str) {
     let result = if cfg!(target_os = "windows") {
         // Through `cmd /c start` because Windows has no "open this" binary, and
         // the empty argument is `start`'s window title — without it, a quoted
@@ -816,6 +827,7 @@ pub fn demo_release() -> Release {
                 screen the way the brush importer's notices once did.\n"
             .to_string(),
         assets: vec![
+            asset("-android-arm64.apk"),
             asset("-x64.msi"),
             asset("-arm64.msi"),
             asset("-x86_64-pc-windows-msvc.zip"),

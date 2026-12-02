@@ -94,6 +94,8 @@ pub enum Stage {
     /// Handing the package to `msiexec`. Windows owns the installation from
     /// here, and the completion screen says so.
     HandingOver,
+    /// The same on Android, whose installer asks before it does anything.
+    AskingAndroid,
 }
 
 impl Stage {
@@ -119,7 +121,7 @@ impl Stage {
             }
             Self::CheckingLength => 0.88,
             Self::Unpacking => 0.92,
-            Self::Installing | Self::HandingOver => 0.97,
+            Self::Installing | Self::HandingOver | Self::AskingAndroid => 0.97,
         })
     }
 
@@ -141,6 +143,7 @@ impl Stage {
             Self::Unpacking => "unpacking the archive".to_string(),
             Self::Installing => "putting the new build in place".to_string(),
             Self::HandingOver => "installing, Windows is handling this from here".to_string(),
+            Self::AskingAndroid => "handing the update to Android".to_string(),
         }
     }
 
@@ -153,10 +156,10 @@ impl Stage {
     /// their installation. The Cancel is therefore taken off the screen rather
     /// than offered and refused.
     pub fn can_stop(self) -> bool {
-        matches!(
-            self,
-            Self::Contacting | Self::Downloading { .. } | Self::CheckingLength
-        )
+        match self {
+            Self::Contacting | Self::Downloading { .. } | Self::CheckingLength => true,
+            Self::Unpacking | Self::Installing | Self::HandingOver | Self::AskingAndroid => false,
+        }
     }
 }
 
@@ -358,10 +361,14 @@ impl Flow {
     /// screen has to say what is true rather than what was asked for.
     pub fn finished(&mut self, outcome: Applied, now: Instant) {
         if self.running() {
-            self.phase = Phase::Done {
-                outcome,
-                countdown: Countdown::started(now),
+            let countdown = match outcome {
+                Applied::Restart | Applied::Installer => Countdown::started(now),
+                // Nothing to count down to. Android closes Umber itself, when
+                // and if the artist says yes, and an Umber that closed first
+                // would take the package away from it.
+                Applied::Package => Countdown::stopped(),
             };
+            self.phase = Phase::Done { outcome, countdown };
         }
     }
 
@@ -507,6 +514,25 @@ mod tests {
         );
     }
 
+    /// Android's installer reads the package out of Umber, so Umber going away
+    /// on a timer would fail the update it had just handed over.
+    #[test]
+    fn a_package_given_to_android_never_closes_umber() {
+        let t0 = Instant::now();
+        let mut flow = flow();
+        flow.begin();
+        flow.stage(Stage::AskingAndroid);
+        flow.finished(Applied::Package, t0);
+        assert_eq!(
+            *flow.phase(),
+            Phase::Done {
+                outcome: Applied::Package,
+                countdown: Countdown::stopped(),
+            },
+        );
+        assert_eq!(flow.due(t0 + RESTART_DELAY * 100), None);
+    }
+
     #[test]
     fn a_second_click_on_update_now_does_not_start_a_second_download() {
         let mut flow = flow();
@@ -631,7 +657,12 @@ mod tests {
         ] {
             assert!(stage.can_stop(), "{stage:?}");
         }
-        for stage in [Stage::Unpacking, Stage::Installing, Stage::HandingOver] {
+        for stage in [
+            Stage::Unpacking,
+            Stage::Installing,
+            Stage::HandingOver,
+            Stage::AskingAndroid,
+        ] {
             assert!(!stage.can_stop(), "{stage:?}");
             let mut flow = flow();
             flow.begin();
@@ -778,6 +809,7 @@ mod tests {
             Stage::Unpacking,
             Stage::Installing,
             Stage::HandingOver,
+            Stage::AskingAndroid,
         ] {
             let label = stage.label().to_lowercase();
             for word in ["verif", "authentic", "secure", "signed", "signature"] {
@@ -793,6 +825,7 @@ mod tests {
         for kind in [
             InstallKind::Portable,
             InstallKind::Msi,
+            InstallKind::Apk,
             InstallKind::AppImage(PathBuf::from("/home/a/Umber.AppImage")),
         ] {
             let a = actions(&kind, &offered(), Some(Arch::X86_64), true);

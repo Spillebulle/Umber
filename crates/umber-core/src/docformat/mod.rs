@@ -192,6 +192,17 @@ pub use history::{HISTORY_ATTR, SaveHistory};
 /// Extension Umber saves with, without the dot.
 pub const EXTENSION: &str = "ora";
 
+/// Whether a file is named as one Umber writes, and so is one a save may go
+/// over.
+///
+/// Umber opens four other formats and writes none of them. A document that took
+/// the path it was read from as the place to save would put an OpenRaster
+/// archive inside somebody's `.psd` or `.png`.
+pub fn is_named_as_document(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION))
+}
+
 /// Revision of Umber's ORA extensions that this build writes and reads.
 ///
 /// Bumped only when a new revision stores something an older Umber would drop

@@ -179,10 +179,17 @@ pub fn sessions_dir() -> Option<PathBuf> {
 /// is none. Never a silent blank.
 pub fn internal_dir_label() -> String {
     match internal_dir() {
+        // A path nobody can go to says nothing.
+        Some(_) if !CAN_REVEAL => "Umber's own storage".to_string(),
         Some(path) => path.display().to_string(),
         None => "unavailable: this system has no data directory".to_string(),
     }
 }
+
+/// Whether there is a file manager that could be shown one of Umber's own
+/// folders. Android keeps an application's storage to itself, so a button there
+/// could only fail.
+pub const CAN_REVEAL: bool = cfg!(not(target_os = "android"));
 
 /// Show a directory in the system file manager.
 ///
@@ -190,6 +197,8 @@ pub fn internal_dir_label() -> String {
 /// with no file manager is a real configuration. A failure is logged and
 /// nothing else happens, because the settings dialog already prints the path
 /// beside the button.
+///
+/// Not offered at all where [`CAN_REVEAL`] is false.
 pub fn reveal(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     let command = if cfg!(target_os = "windows") {
@@ -785,7 +794,7 @@ impl Recoverable {
         match &self.original {
             Some(path) => format!(
                 "Save writes back to {}. Nothing is written there until you do.",
-                path.display(),
+                crate::filedialog::shown(path),
             ),
             None => {
                 "This document had never been saved, so Save will ask where to put it.".to_string()
@@ -878,7 +887,13 @@ pub fn offer_from(
             }
             continue;
         };
-        let original = doc.path.as_deref().map(PathBuf::from);
+        // A marker an older build wrote may name the file another format was
+        // read from, which is not one to save over. See `Session::open`.
+        let original = doc
+            .path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| docformat::is_named_as_document(p));
         // The painter's own file already holds everything this copy does, so
         // there is nothing to offer. Not silence about lost work: whatever was
         // painted after both were written is in neither, and no copy exists
@@ -1688,6 +1703,21 @@ impl Autosave {
     pub fn defer(&mut self, id: DocId, now: Instant) {
         if let Some(record) = self.docs.get_mut(&id) {
             record.last = now;
+        }
+    }
+
+    /// Make every document due at once, whatever its clock says.
+    ///
+    /// For an application about to be put in the background, where the next
+    /// five minutes may never come. Which documents hold work, and whether the
+    /// artist wants autosaving at all, is still [`Self::next_due`]'s.
+    pub fn all_due(&mut self, now: Instant) {
+        for record in self.docs.values_mut() {
+            // A clock that cannot go back that far is a machine that has been
+            // on for less than the interval. It is due when it is due.
+            if let Some(last) = now.checked_sub(self.interval) {
+                record.last = last;
+            }
         }
     }
 
@@ -2673,7 +2703,9 @@ fn run_task(task: Task, images: &Encoded) -> Vec<Report> {
         let written = match encoded_at {
             Some(from) => copy_archive(from, path),
             None => docformat::save_from(path, &document, &mut source).map(|_| ()),
-        };
+        }
+        .map_err(|e| e.to_string())
+        .and_then(|()| crate::filedialog::deliver(path));
         match written {
             Ok(()) => {
                 wrote_user_file = true;
@@ -2681,7 +2713,7 @@ fn run_task(task: Task, images: &Encoded) -> Vec<Report> {
             }
             Err(e) => reports.push(Report::Failed {
                 title: doc.title.clone(),
-                message: format!("{}: {e}", path.display()),
+                message: format!("{}: {e}", crate::filedialog::shown(path)),
             }),
         }
     }
@@ -2743,9 +2775,13 @@ fn write_internal(
     if let Some(dir) = path.parent()
         && let Err(e) = std::fs::create_dir_all(dir)
     {
-        return Err(format!("{} could not be created: {e}", dir.display()));
+        return Err(format!(
+            "{} could not be created: {e}",
+            crate::filedialog::shown(dir)
+        ));
     }
-    docformat::save_from(path, document, source).map_err(|e| format!("{}: {e}", path.display()))?;
+    docformat::save_from(path, document, source)
+        .map_err(|e| format!("{}: {e}", crate::filedialog::shown(path)))?;
     log::debug!("autosave copy at {}", path.display());
     Ok(())
 }
@@ -3223,6 +3259,28 @@ mod tests {
             "an autosave started in the middle of a stroke"
         );
         assert_eq!(autosave.next_due(later, true, &session), Some(id));
+    }
+
+    /// Going into the background does not wait for the clock, and does not
+    /// overrule the artist who switched autosaving off.
+    #[test]
+    fn everything_is_due_when_the_application_is_about_to_be_stopped() {
+        let session = session_of(1);
+        let id = session.active_id();
+        // Short, so an `Instant` can be wound back by it on a machine that has
+        // only just been started.
+        let mut autosave = Autosave {
+            interval: Duration::from_secs(2),
+            ..Autosave::default()
+        };
+        let now = Instant::now();
+        assert_eq!(autosave.next_due(now, true, &session), None);
+        autosave.all_due(now);
+        assert_eq!(autosave.next_due(now, true, &session), Some(id));
+
+        autosave.enabled = false;
+        autosave.all_due(now);
+        assert_eq!(autosave.next_due(now, true, &session), None);
     }
 
     #[test]
@@ -5742,6 +5800,23 @@ mod tests {
         let (found, at_risk) = offer_from(&record, noon(), Path::new(COPIES), &read);
         assert!(found.is_empty(), "{found:?}");
         assert!(at_risk.is_empty());
+    }
+
+    /// A picture opened out of another format is not the document's own file,
+    /// so it neither stands in for the copy nor is written back to.
+    #[test]
+    fn a_file_of_another_format_is_never_the_one_a_recovery_saves_to() {
+        let copy = "/data/autosave/hands-2222222222222222.ora";
+        let record = record_of(vec![marked(
+            "hands.psd",
+            Some("/work/hands.psd"),
+            Some(copy),
+            true,
+        )]);
+        let read = readings(&[(copy, noon()), ("/work/hands.psd", noon())]);
+        let (found, _) = offer_from(&record, noon(), Path::new(COPIES), &read);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].original, None);
     }
 
     /// And its opposite: a copy written after the last Save is the only thing

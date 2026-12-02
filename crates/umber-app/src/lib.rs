@@ -5,6 +5,9 @@
 //! and the iOS host can all drive the same code.
 
 mod about;
+/// Pickers, links and storage, asked of Android.
+#[cfg(target_os = "android")]
+mod android;
 mod app;
 mod autosave;
 mod brushdrag;
@@ -31,6 +34,8 @@ mod dock;
 pub mod docshot;
 mod editor;
 mod exportdlg;
+/// The one door to a file picker, on every platform.
+mod filedialog;
 mod gesture;
 /// One device for every test in this crate that wants one. See its own docs:
 /// the rule is per test *binary*, and this crate is a second one.
@@ -204,12 +209,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 /// Android entry point, invoked by `NativeActivity` via `android_main`.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "C" fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
+// Not `extern "C"`: `android-activity` declares it as an ordinary Rust function
+// and calls it as one, whatever the C entry point it came from was.
+fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
     android_logger::init_once(
         android_logger::Config::default().with_max_level(log::LevelFilter::Info),
     );
+    // Before anything that looks for a home directory, which is everything that
+    // remembers anything.
+    android::init(android_app.clone());
+    crash::install_hook();
+    update::sweep_previous_binary();
 
     let event_loop = EventLoop::<Wake>::with_user_event()
         .with_android_app(android_app)

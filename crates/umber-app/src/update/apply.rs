@@ -13,6 +13,11 @@
 //!   left the artist to start Umber again themselves; `super::installer` has
 //!   what replaced that and why it has to be a second process.
 //!
+//! * **APK** — write the package down and hand Android's installer its address.
+//!   The same division as the MSI, one step further: Android asks the artist,
+//!   replaces the files and offers to start the new build, and nothing here
+//!   could do any of the three.
+//!
 //! The awkward part is Windows, where a running executable cannot be deleted or
 //! written to — but *can* be renamed, because the lock is on the file's data,
 //! not on its directory entry. So the swap is rename-then-replace: the running
@@ -43,6 +48,10 @@ pub enum Applied {
     Restart,
     /// An installer is now running and needs Umber to close.
     Installer,
+    /// Android has the package and is asking the artist about it. Umber keeps
+    /// running, because it is what Android reads the package out of, and is
+    /// closed by the system if the answer is yes.
+    Package,
 }
 
 /// Put a downloaded release in place.
@@ -88,6 +97,12 @@ pub fn apply(
             report(Stage::Installing);
             swap_in(&exe, &binary)?;
             Ok(Applied::Restart)
+        }
+
+        InstallKind::Apk => {
+            report(Stage::AskingAndroid);
+            hand_to_android(bytes)?;
+            Ok(Applied::Package)
         }
 
         // Never reached: nothing is downloaded for these. Kept as a refusal
@@ -179,13 +194,50 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Delete the binary a previous update moved aside.
+/// Where a package waits for Android's installer, and nothing else is kept.
+///
+/// The last part of the path is `UmberActivity.java`'s to know as well: its
+/// provider gives out files from here and from nowhere else.
+#[cfg(target_os = "android")]
+fn package_dir() -> PathBuf {
+    std::env::temp_dir().join("updates")
+}
+
+/// Write the package down and ask Android to install it.
+#[cfg(target_os = "android")]
+fn hand_to_android(bytes: &[u8]) -> Result<(), String> {
+    let dir = package_dir();
+    let path = dir.join("umber-update.apk");
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(&path, bytes))
+        .map_err(|e| format!("Umber could not write the update down: {e}"))?;
+    crate::android::install_apk(&path)
+        .map_err(|e| format!("Android would not open the update: {e}\n\nNothing was changed."))
+}
+
+/// `InstallKind::Apk` is only ever detected on Android.
+#[cfg(not(target_os = "android"))]
+fn hand_to_android(_bytes: &[u8]) -> Result<(), String> {
+    Err("This is not an Android machine. Nothing was changed.".to_string())
+}
+
+/// Delete the binary a previous update moved aside, or the package one was
+/// installed from.
 ///
 /// Called once at start-up. On Windows the old file cannot be deleted while it
 /// is running, so the swap leaves it behind and this is the first moment it can
 /// go. Failure is ignored: a stale `umber.exe.old` is untidy, not broken, and
 /// an application that refused to start over one would be worse.
 pub fn sweep_previous_binary() {
+    // A package is a hundred megabytes of somebody's tablet once it has been
+    // installed, and the start after that is the first moment it is known to
+    // have been.
+    #[cfg(target_os = "android")]
+    if package_dir().exists()
+        && let Err(e) = std::fs::remove_dir_all(package_dir())
+    {
+        log::warn!("could not remove the last update's package: {e}");
+    }
     if !cfg!(windows) {
         return;
     }
