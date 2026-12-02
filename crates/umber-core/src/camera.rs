@@ -11,7 +11,7 @@ use glam::Vec2;
 /// canvas does not occupy the whole window — tool rails and panels take a bite
 /// out of it, and the document should sit in the middle of what is left, not
 /// the middle of the window.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub center: Vec2,
     pub zoom: f32,

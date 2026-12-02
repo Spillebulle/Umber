@@ -3018,15 +3018,40 @@ impl Editor {
         self.camera.zoom_at(pivot, factor, pivot);
     }
 
+    /// Is something being made on the page this moment, so that turning it
+    /// would drag the mark across the picture?
+    ///
+    /// A stroke joins one sample to the next with a straight line, so a page
+    /// turned between two of them puts a line across it. The rotation commands
+    /// ask because they are bare digits, under the hand that is not drawing.
+    fn marking_the_page(&self) -> bool {
+        let floating = self.float.as_ref().is_some_and(|f| f.drag.is_some());
+        floating
+            || match self.interaction {
+                Interaction::Drawing | Interaction::Selecting | Interaction::Pathing => true,
+                Interaction::Idle
+                | Interaction::Panning
+                | Interaction::Zooming
+                | Interaction::Rotating
+                | Interaction::Picking => false,
+            }
+    }
+
     /// Turn the view by `degrees` about the centre of the canvas region, which
     /// is [`Editor::zoom_by`]'s argument over again: a key has no pointer.
     pub fn turn_by(&mut self, degrees: f32) {
+        if self.marking_the_page() {
+            return;
+        }
         let pivot = self.canvas_pivot;
         self.camera.rotate_at(pivot, degrees, pivot);
     }
 
     /// Set the view upright, leaving what is in the middle of it there.
     pub fn reset_turn(&mut self) {
+        if self.marking_the_page() {
+            return;
+        }
         let pivot = self.canvas_pivot;
         self.camera.turn_to(pivot, Turn::NONE, pivot);
     }
@@ -4260,6 +4285,9 @@ impl Editor {
     pub fn aiming_pick(&self, around: Surroundings) -> bool {
         self.ui.tool == Tool::Eyedropper
             && self.interaction.allows_aim()
+            // Two fingers on the glass are not an interaction, and the cursor
+            // is wherever the first of them landed.
+            && self.pinch.is_none()
             && !around.over_area
             && around.focused
             && self.pointer_over_canvas(self.cursor)
@@ -4561,6 +4589,16 @@ mod tests {
             ed.interaction = busy;
             assert!(!ed.aiming_pick(clear()), "{busy:?} is another gesture");
         }
+        // Two fingers carrying the canvas about are one too, with nothing in
+        // `interaction` to say so.
+        ed.interaction = Interaction::Idle;
+        ed.touches.insert(1, Vec2::new(400.0, 400.0));
+        ed.touches.insert(2, Vec2::new(600.0, 400.0));
+        ed.pinched();
+        assert!(!ed.aiming_pick(clear()), "a pinch is another gesture");
+        ed.touches.clear();
+        ed.pinched();
+        assert!(ed.aiming_pick(clear()));
     }
 
     #[test]
@@ -6977,6 +7015,29 @@ mod tests {
         assert!(ed.camera.turn.is_none());
         assert!((ed.screen_to_doc(pivot) - middle).length() < 1e-3);
         assert!(!ed.turning_view(), "a key is not a hand");
+    }
+
+    /// The keys are bare digits under the other hand, and a page turned between
+    /// two samples of a stroke is a straight line across the picture.
+    #[test]
+    fn a_rotate_key_does_nothing_while_a_mark_is_being_made() {
+        let mut ed = windowed();
+        for (held, turns) in [
+            (Interaction::Drawing, false),
+            (Interaction::Selecting, false),
+            (Interaction::Pathing, false),
+            (Interaction::Panning, true),
+            (Interaction::Rotating, true),
+            (Interaction::Idle, true),
+        ] {
+            ed.camera.turn = Turn::from_degrees(30.0);
+            ed.interaction = held;
+            ed.turn_by(15.0);
+            let after = if turns { 45.0 } else { 30.0 };
+            assert!((ed.camera.turn.degrees() - after).abs() < 1e-3, "{held:?}");
+            ed.reset_turn();
+            assert_eq!(ed.camera.turn.is_none(), turns, "{held:?}");
+        }
     }
 
     #[test]

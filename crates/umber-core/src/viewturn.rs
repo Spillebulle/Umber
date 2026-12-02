@@ -14,16 +14,16 @@
 //! enough apart to mean it, and the degrees spent getting there are **not** then
 //! paid out in one go: the view starts turning from where it was.
 //!
-//! The angle that counts is the net one since the second finger landed, so a
-//! hand that wobbles either way for a minute does not add up to a twist. Once
-//! past, it stays past until a finger lifts.
+//! The angle that counts is the net one made while the fingers are that far
+//! apart, so a hand that wobbles either way for a minute does not add up to a
+//! twist. Once past, it stays past until a finger lifts.
 //!
 //! ## Why the right angles stick
 //!
 //! Turning back to exactly upright by hand is otherwise impossible, and almost
 //! upright is the one angle nobody wants. Within [`hold`] of a right angle the
 //! view stays on it, and over the same distance again it catches up, so the
-//! view never jumps and beyond that it is exactly where the hand has put it.
+//! view never jumps and beyond that it follows degree for degree.
 //! Upright holds twice as wide as the other three, because it is the one people
 //! are nearly always trying to get back to.
 
@@ -51,12 +51,12 @@ pub fn hold(quarter: f32) -> f32 {
 pub const WELL_APART: f32 = 80.0;
 
 /// How far apart they have to be for the line between them to be worth an angle
-/// at all, in screen pixels. Once a twist has begun this is the only test, so
+/// at all, in points. Once a twist has begun this is the only test, so
 /// closing the hand in the middle of one does not stop it.
 const LEAST_SPREAD: f32 = 24.0;
 
-/// How far from the middle of the view the pointer has to be for a drag round
-/// it to be worth an angle, for the same reason.
+/// How far from the middle of the view the pointer has to stay for a drag round
+/// it to be worth an angle, in points, for the same reason.
 const LEAST_ARM: f32 = 8.0;
 
 /// What the view shows for a hand that has asked for `raw` degrees.
@@ -142,8 +142,7 @@ pub struct Pinch {
     /// The net turn since the fingers landed, until it is a twist.
     twist: f32,
     twisting: bool,
-    /// [`WELL_APART`] in screen pixels.
-    apart: f32,
+    per_point: f32,
     grip: Grip,
 }
 
@@ -156,7 +155,7 @@ impl Pinch {
             b,
             twist: 0.0,
             twisting: false,
-            apart: (WELL_APART * per_point).max(LEAST_SPREAD),
+            per_point,
             grip: Grip::default(),
         }
     }
@@ -180,8 +179,8 @@ impl Pinch {
         let least = if self.twisting {
             LEAST_SPREAD
         } else {
-            self.apart
-        };
+            WELL_APART
+        } * self.per_point;
         if spread_was > least && spread > least {
             let by = self.past_the_dead_angle(angle_between(was, now));
             if by != 0.0 {
@@ -211,9 +210,23 @@ impl Pinch {
 ///
 /// There is no dead angle, because nobody makes this drag by accident: it is
 /// asked for by name with two keys held.
-pub fn turn_by_drag(grip: &mut Grip, camera: &mut Camera, from: Vec2, to: Vec2, pivot: Vec2) {
+///
+/// **It is the line between the two samples that has to clear the middle, and
+/// not only its ends.** A quick drag straight across steps over the middle
+/// between one sample and the next, and the angle between those two is half a
+/// turn: the page upside down in one event.
+pub fn turn_by_drag(
+    grip: &mut Grip,
+    camera: &mut Camera,
+    from: Vec2,
+    to: Vec2,
+    pivot: Vec2,
+    per_point: f32,
+) {
     let (from, to) = (from - pivot, to - pivot);
-    if from.length() < LEAST_ARM || to.length() < LEAST_ARM {
+    let step = to - from;
+    let along = (-from.dot(step) / step.length_squared().max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
+    if (from + step * along).length() < LEAST_ARM * per_point {
         return;
     }
     let to = grip.turn(camera.turn, angle_between(from, to));
@@ -432,6 +445,27 @@ mod tests {
         assert!(cam.turn.is_none());
     }
 
+    /// What a closing hand may come down to is a size too, and on a screen of
+    /// three pixels to the point 60 of them are two fingertips touching.
+    #[test]
+    fn a_hand_closed_in_the_middle_of_a_twist_stops_turning_on_a_dense_screen() {
+        let mid = vec2(420.0, 300.0);
+        for (per_point, turns) in [(1.0, true), (3.0, false)] {
+            let mut cam = camera(30.0);
+            let (a, b) = fingers(mid, 400.0, 0.0);
+            let mut pinch = Pinch::new(a, b, per_point);
+            let (a, b) = fingers(mid, 400.0, 10.0);
+            pinch.moved(a, b, &mut cam, PIVOT);
+            assert!(pinch.twisting());
+            let (a, b) = fingers(mid, 60.0, 10.0);
+            pinch.moved(a, b, &mut cam, PIVOT);
+            let before = cam.turn;
+            let (a, b) = fingers(mid, 60.0, 30.0);
+            pinch.moved(a, b, &mut cam, PIVOT);
+            assert_eq!(cam.turn != before, turns, "at {per_point}");
+        }
+    }
+
     #[test]
     fn a_view_turned_by_something_else_is_taken_hold_of_where_it_is() {
         let mut grip = Grip::default();
@@ -451,7 +485,7 @@ mod tests {
         for step in 1..=30 {
             // Clockwise on screen, and not at a constant distance.
             let at = Vec2::from_angle((step as f32).to_radians()) * (200.0 + step as f32);
-            turn_by_drag(&mut grip, &mut cam, from, PIVOT + at, PIVOT);
+            turn_by_drag(&mut grip, &mut cam, from, PIVOT + at, PIVOT, 1.0);
             from = PIVOT + at;
         }
         assert!((cam.turn.degrees() - 50.0).abs() < 0.05, "{:?}", cam.turn);
@@ -465,6 +499,7 @@ mod tests {
             PIVOT + vec2(200.0, 0.0),
             to,
             PIVOT,
+            1.0,
         );
         assert!(cam.turn.degrees() > 0.5);
     }
@@ -473,9 +508,21 @@ mod tests {
     fn a_drag_through_the_very_middle_does_not_spin_the_page() {
         let mut cam = camera(20.0);
         let mut grip = Grip::default();
-        let near = PIVOT + vec2(2.0, 1.0);
-        turn_by_drag(&mut grip, &mut cam, near, PIVOT - vec2(90.0, 0.0), PIVOT);
-        turn_by_drag(&mut grip, &mut cam, PIVOT + vec2(90.0, 0.0), near, PIVOT);
-        assert_eq!(cam.turn, camera(20.0).turn);
+        let mut drag = |from: Vec2, to: Vec2, per_point: f32| {
+            let (from, to) = (PIVOT + from, PIVOT + to);
+            turn_by_drag(&mut grip, &mut cam, from, to, PIVOT, per_point);
+            cam.turn.degrees()
+        };
+        // Into the middle, out of it, and clean over it in one step, which is
+        // the one neither end can see.
+        let near = vec2(2.0, 1.0);
+        assert_eq!(drag(near, vec2(-90.0, 0.0), 1.0), 20.0);
+        assert_eq!(drag(vec2(90.0, 0.0), near, 1.0), 20.0);
+        assert_eq!(drag(vec2(-60.0, 3.0), vec2(70.0, -2.0), 1.0), 20.0);
+        assert_eq!(drag(Vec2::ZERO, Vec2::ZERO, 1.0), 20.0);
+        // The margin is in points: twelve pixels clears it on one screen and is
+        // inside it on another.
+        assert_eq!(drag(vec2(-5.0, 12.0), vec2(5.0, 12.0), 2.0), 20.0);
+        assert!(drag(vec2(-5.0, 12.0), vec2(5.0, 12.0), 1.0) < 0.0);
     }
 }

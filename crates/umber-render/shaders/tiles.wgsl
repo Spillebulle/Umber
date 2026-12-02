@@ -215,7 +215,9 @@ fn tile_bilinear(
 // aliasing reported against 0.1.4 and it is a minification problem, not a
 // geometry one: the canvas is a fullscreen triangle sampling a texture, so
 // multisampling has no edges to work on and would cost four times the pass to
-// change nothing at all.
+// change nothing at all. (The page's own border on a *turned* view is an edge,
+// and a hard one: it is decided per pixel by the bounds test in
+// `composite.wgsl`, and nothing smooths it yet.)
 //
 // `spread.z` is the extra width to cover **beyond the one texel a bilinear tap
 // already spans**, in document texels, which is what makes this continuous at

@@ -399,7 +399,11 @@ pub struct UmberApp {
     /// On the application rather than in `Editor` for the reason `put_down_at`
     /// is: it is the pointer's state in physical pixels, and nothing about it
     /// survives the release.
-    picked_at: Option<Vec2>,
+    ///
+    /// The view is in it as well as the pointer, because a key that turns or
+    /// zooms the canvas puts another colour under a pointer held still, and a
+    /// loupe still showing the old one would promise what a click does not take.
+    picked_at: Option<(Vec2, umber_core::Camera, Vec2)>,
     /// Whether a transform-tool press on a vector layer has already said so.
     ///
     /// See [`LiftNotice`]. On the application for the reason `picked_at` is:
@@ -3817,10 +3821,10 @@ impl UmberApp {
             Aimed::Hovering => false,
             Aimed::Dragging => true,
         };
-        if self.picked_at == Some(self.editor.cursor) {
+        if self.picked_at == Some(self.pick_view()) {
             return;
         }
-        self.picked_at = Some(self.editor.cursor);
+        self.picked_at = Some(self.pick_view());
         self.take_sample(keep);
     }
 
@@ -3890,8 +3894,14 @@ impl UmberApp {
     /// a second route to a colour, because both ends come back through
     /// `Color::from_srgb_u8` here.
     fn pick_now(&mut self) {
-        self.picked_at = Some(self.editor.cursor);
+        self.picked_at = Some(self.pick_view());
         self.take_sample(true);
+    }
+
+    /// Everything that decides which pixel is under the pointer.
+    fn pick_view(&self) -> (Vec2, umber_core::Camera, Vec2) {
+        let ed = &self.editor;
+        (ed.cursor, ed.camera, ed.canvas_pivot)
     }
 
     /// One read under the cursor: the loupe's picture, and — where `keep` — the
@@ -6216,6 +6226,7 @@ impl UmberApp {
                     from,
                     pos,
                     pivot,
+                    self.editor.pixels_per_point,
                 );
             }
             // Nothing is held, so two things live here, and they are mutually
@@ -6580,8 +6591,12 @@ impl UmberApp {
                     winit::keyboard::Key::Character(text) => Some(text.as_str()),
                     _ => None,
                 };
+                let bound = |key| shortcuts::resolve(&self.bindings, key, self.modifiers).is_some();
                 if let PhysicalKey::Code(code) = event.physical_key
-                    && self.handle_keys(shortcuts::typed_key(code, typed), event.state.is_pressed())
+                    && self.handle_keys(
+                        shortcuts::dispatch_key(code, typed, bound),
+                        event.state.is_pressed(),
+                    )
                     && let Some(g) = self.gfx.as_ref()
                 {
                     g.window.request_redraw();

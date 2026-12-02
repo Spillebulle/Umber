@@ -1072,6 +1072,26 @@ pub fn typed_key(physical: KeyCode, typed: Option<&str>) -> KeyCode {
     typed.and_then(key_for_text).unwrap_or(physical)
 }
 
+/// [`typed_key`], with a digit given back its position where the character it
+/// prints is bound to nothing.
+///
+/// A French keyboard prints `'` and `-` on the keys a hand calls 4 and 6, so
+/// those two folded onto punctuation and a command bound to either digit could
+/// not be reached. The punctuation is still asked first, because Ctrl and that
+/// same `-` is how such a keyboard zooms out. Digits alone, because they are
+/// the keys every layout agrees on the place of, whatever it prints on them.
+pub fn dispatch_key(
+    physical: KeyCode,
+    typed: Option<&str>,
+    bound: impl Fn(KeyCode) -> bool,
+) -> KeyCode {
+    let folded = typed_key(physical, typed);
+    if folded != physical && key_id(physical).starts_with("Digit") && !bound(folded) {
+        return physical;
+    }
+    folded
+}
+
 /// Stable identifier for the preferences file, e.g. "KeyZ", "BracketLeft".
 pub fn key_id(key: KeyCode) -> String {
     format!("{key:?}")
@@ -2069,6 +2089,27 @@ mod tests {
             hit(typed_key(KeyCode::Equal, Some("+")), CTRL | SHIFT),
             Some(Action::ZoomIn)
         );
+    }
+
+    #[test]
+    fn a_digit_that_prints_punctuation_is_still_a_digit() {
+        // A French board: 4 prints `'`, 5 prints `(` and 6 prints `-`.
+        let press = |key, typed, mods| {
+            let bound = |key| hit(key, mods).is_some();
+            hit(dispatch_key(key, Some(typed), bound), mods)
+        };
+        let left = press(KeyCode::Digit4, "'", NONE);
+        let reset = press(KeyCode::Digit5, "(", NONE);
+        let right = press(KeyCode::Digit6, "-", NONE);
+        assert_eq!(left, Some(Action::RotateViewLeft));
+        assert_eq!(reset, Some(Action::ResetRotation));
+        assert_eq!(right, Some(Action::RotateViewRight));
+        // And the key with a minus on it still zooms out.
+        let out = press(KeyCode::Digit6, "-", CTRL);
+        assert_eq!(out, Some(Action::ZoomOut));
+        // A key that is not a digit is what it prints and nothing else.
+        let slash = dispatch_key(KeyCode::Slash, Some("-"), |_| false);
+        assert_eq!(slash, KeyCode::Minus);
     }
 
     #[test]
