@@ -3012,6 +3012,7 @@ dependencies = [
  "env_logger",
  "flate2",
  "glam",
+ "jni",
  "libc",
  "log",
  "png",

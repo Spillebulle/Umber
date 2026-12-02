@@ -184,12 +184,19 @@ pub fn internal_dir_label() -> String {
     }
 }
 
+/// Whether there is a file manager that could be shown one of Umber's own
+/// folders. Android keeps an application's storage to itself, so a button there
+/// could only fail.
+pub const CAN_REVEAL: bool = cfg!(not(target_os = "android"));
+
 /// Show a directory in the system file manager.
 ///
 /// Best effort by construction: there is no portable way to ask, and a desktop
 /// with no file manager is a real configuration. A failure is logged and
 /// nothing else happens, because the settings dialog already prints the path
 /// beside the button.
+///
+/// Not offered at all where [`CAN_REVEAL`] is false.
 pub fn reveal(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     let command = if cfg!(target_os = "windows") {
@@ -1691,6 +1698,21 @@ impl Autosave {
         }
     }
 
+    /// Make every document due at once, whatever its clock says.
+    ///
+    /// For an application about to be put in the background, where the next
+    /// five minutes may never come. Which documents hold work, and whether the
+    /// artist wants autosaving at all, is still [`Self::next_due`]'s.
+    pub fn all_due(&mut self, now: Instant) {
+        for record in self.docs.values_mut() {
+            // A clock that cannot go back that far is a machine that has been
+            // on for less than the interval. It is due when it is due.
+            if let Some(last) = now.checked_sub(self.interval) {
+                record.last = last;
+            }
+        }
+    }
+
     /// Sweep the internal directory of anything expired, once per run.
     ///
     /// Driven from the frame loop rather than from start-up because the expiry
@@ -2673,7 +2695,9 @@ fn run_task(task: Task, images: &Encoded) -> Vec<Report> {
         let written = match encoded_at {
             Some(from) => copy_archive(from, path),
             None => docformat::save_from(path, &document, &mut source).map(|_| ()),
-        };
+        }
+        .map_err(|e| e.to_string())
+        .and_then(|()| crate::filedialog::deliver(path));
         match written {
             Ok(()) => {
                 wrote_user_file = true;
@@ -3223,6 +3247,28 @@ mod tests {
             "an autosave started in the middle of a stroke"
         );
         assert_eq!(autosave.next_due(later, true, &session), Some(id));
+    }
+
+    /// Going into the background does not wait for the clock, and does not
+    /// overrule the artist who switched autosaving off.
+    #[test]
+    fn everything_is_due_when_the_application_is_about_to_be_stopped() {
+        let session = session_of(1);
+        let id = session.active_id();
+        // Short, so an `Instant` can be wound back by it on a machine that has
+        // only just been started.
+        let mut autosave = Autosave {
+            interval: Duration::from_secs(2),
+            ..Autosave::default()
+        };
+        let now = Instant::now();
+        assert_eq!(autosave.next_due(now, true, &session), None);
+        autosave.all_due(now);
+        assert_eq!(autosave.next_due(now, true, &session), Some(id));
+
+        autosave.enabled = false;
+        autosave.all_due(now);
+        assert_eq!(autosave.next_due(now, true, &session), None);
     }
 
     #[test]

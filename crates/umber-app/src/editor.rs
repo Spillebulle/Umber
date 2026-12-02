@@ -1331,9 +1331,9 @@ pub struct Editor {
     /// placement the artist abandoned cannot attach itself to the next paste's
     /// commit.
     ///
-    /// The three places that clear [`Editor::float`] and leave this alone —
-    /// `App::cancel_transform`, `Editor::install_document` and `App::suspended`
-    /// — are therefore safe rather than forgotten, and they are named here
+    /// The two places that clear [`Editor::float`] and leave this alone —
+    /// `App::cancel_transform` and `Editor::install_document` — are therefore
+    /// safe rather than forgotten, and they are named here
     /// because "there is no third site" was written first and was not true.
     /// Nothing reads this without a float, and no float exists that
     /// `begin_float` did not install.
@@ -3496,26 +3496,6 @@ impl Editor {
             .enumerate()
             .filter(|(_, tab)| tab.modified)
             .map(|(i, _)| i)
-            .collect()
-    }
-
-    /// Every open document and how many texture-array slices its layers
-    /// occupy. The live document is included.
-    ///
-    /// Used to rebuild GPU storage after the surface has been destroyed and
-    /// recreated, which on Android happens whenever the app is backgrounded.
-    /// The slot count has to travel with the document: a renderer is built with
-    /// room for a few slices, and a document with more layers than that would
-    /// come back to a texture array too shallow to commit its strokes into.
-    pub fn open_documents(&self) -> Vec<(DocId, Document, u32)> {
-        let live = (self.doc, self.layers.slot_capacity_needed());
-        self.session
-            .tabs()
-            .iter()
-            .map(|tab| {
-                let (doc, slots) = tab.parked_storage().unwrap_or(live);
-                (tab.id, doc, slots)
-            })
             .collect()
     }
 

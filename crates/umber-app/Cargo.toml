@@ -22,9 +22,7 @@ egui-winit = { workspace = true }
 glam = { workspace = true }
 pollster = { workspace = true }
 log = { workspace = true }
-env_logger = { workspace = true }
 png = "0.18.1"
-rfd = "0.17.2"
 directories = "6"
 
 # The splash paints the window before wgpu exists, which is the only way to
@@ -136,6 +134,19 @@ arboard = { version = "3.6", default-features = false, features = [
     "wayland-data-control",
 ] }
 
+# The file pickers. Android has no backend in it, and needs a picker of its own
+# anyway because what Android answers with is not a path. See `filedialog.rs`.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd = "0.17.2"
+
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { workspace = true, features = ["android-native-activity"] }
 android_logger = "0.15"
+# Calling the activity's own methods: pickers, links, the installer. The version
+# `android-activity` already builds, so this is no second copy. See
+# `src/android.rs`.
+jni = "0.22"
+
+[dev-dependencies]
+# `examples/docs-images.rs` alone.
+env_logger = { workspace = true }

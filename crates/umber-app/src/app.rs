@@ -130,7 +130,16 @@ fn ui_owns_pointer(editor: &Editor, ctx: &egui::Context, screen: Vec2) -> bool {
 /// the surface across suspend/resume while the editor state must survive.
 struct Graphics {
     window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
+    /// What is drawn to, and the one thing here Android takes away.
+    ///
+    /// `None` only between a suspend and the resume after it. Everything else
+    /// in this struct outlives the window: the device was made *for* a surface
+    /// and is not tied to one, so the layers, the undo patches' slices and a
+    /// floating transform are all still there when the artist comes back.
+    surface: Option<wgpu::Surface<'static>>,
+    /// Which native window `surface` was made for. See [`Graphics::follow_window`].
+    #[cfg(target_os = "android")]
+    surface_window: Option<usize>,
     config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
     /// One renderer per open document, keyed by [`DocId`].
@@ -161,9 +170,57 @@ impl Graphics {
     /// of three. It also means a resize does not leave a deferred reconfigure
     /// behind it to be paid for a second time on the next frame.
     fn reconfigure_surface(&mut self) {
-        self.surface.configure(&self.gpu.device, &self.config);
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.gpu.device, &self.config);
+        }
         self.reconfigure_pending = false;
     }
+
+    /// Make a surface for the window as it is now, where there is none.
+    ///
+    /// The format is not asked for again. Every pipeline was built for the one
+    /// in `config`, and the same device and the same kind of window answer the
+    /// same way.
+    fn restore_surface(&mut self) {
+        if self.surface.is_some() {
+            return;
+        }
+        match self.gpu.instance.create_surface(self.window.clone()) {
+            Ok(surface) => {
+                let size = self.window.inner_size();
+                self.config.width = size.width.max(1);
+                self.config.height = size.height.max(1);
+                self.surface = Some(surface);
+                self.reconfigure_surface();
+            }
+            // Nothing to draw on yet. The next resume or frame asks again.
+            Err(e) => log::warn!("no surface for the window: {e}"),
+        }
+    }
+
+    /// Keep the surface to the window Android has given us, if any.
+    ///
+    /// Asked of the platform rather than kept up by events, because an event
+    /// can be missed: a file picker reads the queue itself while it is up (see
+    /// `crate::android`), so winit may never say the window went and came back.
+    /// Drawing to a window that has gone is an error the device reports as
+    /// fatal.
+    #[cfg(target_os = "android")]
+    fn follow_window(&mut self) {
+        let now = crate::android::window_id();
+        if now == self.surface_window && self.surface.is_some() == now.is_some() {
+            return;
+        }
+        self.surface = None;
+        self.surface_window = now;
+        if now.is_some() {
+            self.restore_surface();
+        }
+    }
+
+    /// No desktop takes a window away from under an application.
+    #[cfg(not(target_os = "android"))]
+    fn follow_window(&mut self) {}
 
     /// Give a document its own layer storage, cleared and ready to paint on.
     ///
@@ -355,10 +412,8 @@ pub struct UmberApp {
     /// exist at all — so it is held here and spent at the end of
     /// [`Self::resumed`], on the far side of the one place that answer arrives.
     ///
-    /// Taken rather than cleared, so the Android path cannot reopen it: that
-    /// runs `resumed` again with the session already live, and a second copy of
-    /// the artist's document appearing on a resume is not what the command line
-    /// asked for.
+    /// Taken rather than cleared, so nothing that comes through there again can
+    /// open a second copy of the artist's document.
     opening: Option<PathBuf>,
 }
 
@@ -692,8 +747,8 @@ impl UmberApp {
             // changed mid-stroke would leave the coverage already in the
             // scratch clipped by one that has gone. Compared by `Arc`
             // identity, so an unchanged selection costs a pointer comparison —
-            // and this is also what re-binds it after a tab switch or an
-            // Android resume, where the renderer is a different object.
+            // and this is also what re-binds it after a tab switch, where the
+            // renderer is a different object.
             let selection = self.editor.selection.clone();
             canvas.set_selection(&gfx.gpu.device, &gfx.gpu.queue, selection);
 
@@ -1216,8 +1271,8 @@ impl UmberApp {
     /// draw index back, which this throws away because no other caller has a
     /// stroke in flight to preview.
     ///
-    /// `None` where there is no renderer, which is the resume path: there are no
-    /// pixels to composite either.
+    /// `None` where there is no renderer, so there are no pixels to composite
+    /// either.
     fn baked_draws(&mut self, float: Option<(u32, u32)>) -> Option<Vec<LayerDraw>> {
         let id = self.editor.session.active_id();
         let base = self.editor.effect_slot_base();
@@ -3141,7 +3196,7 @@ impl UmberApp {
     /// is now only what the ceiling assertion is stated against, since neither
     /// figure decides an allocation. See that method.
     ///
-    /// With no graphics yet — the Android path before `resumed` — there is
+    /// With no graphics yet, before the first `resumed`, there is
     /// nothing to ask and nothing to refuse; the caller's own `self.gfx` check
     /// below is what stops the edit reaching a renderer that does not exist.
     fn reserve_a_slice(&mut self) -> Result<(), Vram> {
@@ -4057,6 +4112,53 @@ impl UmberApp {
         crate::autosave::interrupt(&mut self.editor.autosave, canvases, id);
     }
 
+    /// Get every unsaved document off the graphics card and to the autosave's
+    /// writer, before the platform stops running us.
+    ///
+    /// Android may end an application in the background whenever it wants the
+    /// memory, and says nothing when it does. So the autosave's clock is not
+    /// waited for here. Bounded, because Java's interface thread is waiting for
+    /// this one: a document too large to read back in time is left part read,
+    /// and goes on from there if the artist comes back.
+    ///
+    /// The pixels are the layers' own, so a floating transform is written as it
+    /// was before it was lifted, which is a whole picture and not a broken one.
+    fn save_before_background(&mut self) {
+        const LIMIT: std::time::Duration = std::time::Duration::from_millis(1500);
+        let Some(gfx) = self.gfx.as_mut() else { return };
+        let started = std::time::Instant::now();
+        self.editor.autosave.all_due(started);
+        loop {
+            let mut encoder =
+                gfx.gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("background-save"),
+                    });
+            crate::autosave::drive(
+                &mut self.editor,
+                &gfx.gpu,
+                &mut gfx.canvases,
+                &mut encoder,
+                true,
+            );
+            gfx.gpu.queue.submit(Some(encoder.finish()));
+            // Every document that was due has been handed over.
+            if !self.editor.autosave.capturing() {
+                return;
+            }
+            if let Some(notice) =
+                crate::autosave::collect(&mut self.editor, &gfx.gpu, &mut gfx.canvases)
+            {
+                self.editor.notice = Some(notice);
+            }
+            if started.elapsed() > LIMIT {
+                log::warn!("left for the background with a document still being read back");
+                return;
+            }
+        }
+    }
+
     fn save_document(&mut self, always_ask: bool) -> bool {
         // The floating pixels are not in any layer yet, so a save that ran
         // round them would write a file that disagreed with the screen. Put
@@ -4082,7 +4184,7 @@ impl UmberApp {
                         docformat::EXTENSION
                     ),
                 };
-                let Some(picked) = rfd::FileDialog::new()
+                let Some(picked) = crate::filedialog::FileDialog::new()
                     .set_title(if always_ask {
                         "Save document as"
                     } else {
@@ -4191,6 +4293,10 @@ impl UmberApp {
                 },
                 &mut source,
             )
+            .map_err(|e| e.to_string())
+            // Where a picker's answer is not a place on this machine's own
+            // disk, the file is not saved until it has been put there.
+            .and_then(|warnings| crate::filedialog::deliver(&path).map(|()| warnings))
         };
 
         match outcome {
@@ -4222,7 +4328,7 @@ impl UmberApp {
                 log::error!("could not save {}: {error}", path.display());
                 self.editor.notice = Some(Notice {
                     title: format!("Could not save “{name}”"),
-                    lines: vec![error.to_string()],
+                    lines: vec![error],
                 });
                 false
             }
@@ -4282,7 +4388,7 @@ impl UmberApp {
             return;
         }
 
-        let Some(picked) = rfd::FileDialog::new()
+        let Some(picked) = crate::filedialog::FileDialog::new()
             .set_title(format!("Export {}", options.format.label()))
             .add_filter(options.format.filter(), options.format.extensions())
             .set_file_name(suggested)
@@ -4316,9 +4422,9 @@ impl UmberApp {
                 // `docformat`'s atomic write, not a second temp-and-rename: an
                 // export that dies halfway must not replace a good file with a
                 // truncated one either.
-                docformat::write_encoded(&target.path, &bytes)
-                    .map(|()| bytes.len())
-                    .map_err(|e| e.to_string())
+                docformat::write_encoded(&target.path, &bytes).map_err(|e| e.to_string())?;
+                crate::filedialog::deliver(&target.path)?;
+                Ok(bytes.len())
             });
 
         match written {
@@ -4376,7 +4482,7 @@ impl UmberApp {
             return;
         }
 
-        let Some(picked) = rfd::FileDialog::new()
+        let Some(picked) = crate::filedialog::FileDialog::new()
             .set_title("Export print sheet")
             .add_filter("PDF", &["pdf"])
             .set_file_name(suggested)
@@ -4414,7 +4520,8 @@ impl UmberApp {
         let written = docformat::write_with(&path, |file| {
             printsheet::write(&mut std::io::BufWriter::new(file), &sheet).map_err(Into::into)
         })
-        .map_err(|e| e.to_string());
+        .map_err(|e| e.to_string())
+        .and_then(|()| crate::filedialog::deliver(&path));
 
         match written {
             Ok(()) => {
@@ -4542,6 +4649,10 @@ impl UmberApp {
         self.pick_this_frame();
 
         let Some(gfx) = self.gfx.as_mut() else { return };
+        gfx.follow_window();
+        if gfx.surface.is_none() {
+            return;
+        }
 
         let now = std::time::Instant::now();
         if let Some(prev) = self.last_frame {
@@ -4672,6 +4783,10 @@ impl UmberApp {
                 .update_texture(&gfx.gpu.device, &gfx.gpu.queue, *id, delta);
         }
 
+        // Again, because a file picker opened from the interface above can have
+        // cost this frame the window it started with.
+        gfx.follow_window();
+
         // A reconfigure an earlier frame asked for and could not do itself,
         // paid here — before anything is acquired, which is the whole point of
         // deferring it. See `swapchain`.
@@ -4684,16 +4799,21 @@ impl UmberApp {
         // texture and which of them reconfigures — and, the part that was a
         // crash, *when* — is the model's, so it can be tested without a
         // surface. The harness has none.
-        let (acquisition, texture) = match gfx.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) => (swapchain::Acquisition::Fresh, Some(t)),
-            wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+        let answer = gfx.surface.as_ref().map(wgpu::Surface::get_current_texture);
+        let (acquisition, texture) = match answer {
+            // No window to draw into, which is what hidden means.
+            None => (swapchain::Acquisition::Occluded, None),
+            Some(wgpu::CurrentSurfaceTexture::Success(t)) => {
+                (swapchain::Acquisition::Fresh, Some(t))
+            }
+            Some(wgpu::CurrentSurfaceTexture::Suboptimal(t)) => {
                 (swapchain::Acquisition::Suboptimal, Some(t))
             }
-            wgpu::CurrentSurfaceTexture::Outdated => (swapchain::Acquisition::Outdated, None),
-            wgpu::CurrentSurfaceTexture::Lost => (swapchain::Acquisition::Lost, None),
-            wgpu::CurrentSurfaceTexture::Occluded => (swapchain::Acquisition::Occluded, None),
-            wgpu::CurrentSurfaceTexture::Timeout => (swapchain::Acquisition::Timeout, None),
-            other => {
+            Some(wgpu::CurrentSurfaceTexture::Outdated) => (swapchain::Acquisition::Outdated, None),
+            Some(wgpu::CurrentSurfaceTexture::Lost) => (swapchain::Acquisition::Lost, None),
+            Some(wgpu::CurrentSurfaceTexture::Occluded) => (swapchain::Acquisition::Occluded, None),
+            Some(wgpu::CurrentSurfaceTexture::Timeout) => (swapchain::Acquisition::Timeout, None),
+            Some(other) => {
                 log::warn!("could not acquire surface texture: {other:?}");
                 (swapchain::Acquisition::Failed, None)
             }
@@ -4735,8 +4855,9 @@ impl UmberApp {
         // emits `Resized` for both — including on Wayland, where a scale
         // change queues one — which requests a redraw and reconfigures on the
         // spot. Vulkan also reports it for a surface *transform* change, which
-        // is a device rotation: no desktop produces one, and it is the case to
-        // re-examine if Android is ever built.
+        // is a device rotation: no desktop produces one, and on Android, where
+        // a phone held sideways is rotated for good, wgpu reads the answer as
+        // an ordinary success.
         gfx.reconfigure_pending |= frame.reconfigure_later();
 
         // The renderer of the document in front. Every other open document has
@@ -5510,7 +5631,7 @@ impl UmberApp {
     /// Open a document written by another application.
     fn open_file(&mut self) {
         let extensions = umber_core::docimport::supported_extensions();
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::filedialog::FileDialog::new()
             .set_title("Open document")
             // Built from the importer's own list rather than typed out again,
             // so a format added there appears here without a second edit.
@@ -6706,7 +6827,12 @@ impl UmberApp {
 
 impl ApplicationHandler<Wake> for UmberApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gfx.is_some() {
+        // Back from being suspended, which only Android does: the window is a
+        // new one and everything else is where it was left.
+        if let Some(gfx) = self.gfx.as_mut() {
+            gfx.follow_window();
+            gfx.restore_surface();
+            gfx.window.request_redraw();
             return;
         }
 
@@ -6810,11 +6936,8 @@ impl ApplicationHandler<Wake> for UmberApp {
         // Compiled once here; every further document clones the pipeline
         // handles out of this one. See `Graphics::add_canvas`.
         // At start-up the slot count is one and the speculative floor decides.
-        // It matters on the Android path, where `resumed` runs again with a
-        // session already open: the live document can have any number of
-        // layers, and its slots have to exist before the first stroke commits
-        // into one. Stated to the constructor rather than grown into
-        // afterwards, for the reason `CanvasRenderer::for_document` gives.
+        // Asked of the stack rather than assumed, for the reason
+        // `CanvasRenderer::for_document` gives.
         let mut canvas = CanvasRenderer::new(
             &gpu.device,
             &gpu.queue,
@@ -6887,14 +7010,14 @@ impl ApplicationHandler<Wake> for UmberApp {
         self.editor.canvas_pivot = self.editor.canvas_size * 0.5;
         self.editor.fit_view();
 
-        let documents = self.editor.open_documents();
-        let active = self.editor.session.active_id();
         let mut canvases = HashMap::new();
-        canvases.insert(active, canvas);
+        canvases.insert(self.editor.session.active_id(), canvas);
 
         self.gfx = Some(Graphics {
             window,
-            surface,
+            surface: Some(surface),
+            #[cfg(target_os = "android")]
+            surface_window: crate::android::window_id(),
             config,
             gpu,
             canvases,
@@ -6905,27 +7028,6 @@ impl ApplicationHandler<Wake> for UmberApp {
             // window reported, so nothing is owed.
             reconfigure_pending: false,
         });
-
-        // Normally there is exactly one document here, this being start-up.
-        // The loop is for the Android path, where the surface is destroyed on
-        // suspend and rebuilt on resume with the session still open: every
-        // document needs its storage back. Their pixels do not survive that —
-        // they never have — but a document without a renderer would be a blank
-        // window with no way out.
-        if documents.len() > 1 {
-            log::warn!(
-                "rebuilding storage for {} documents after the surface was lost; \
-                 their contents are gone",
-                documents.len(),
-            );
-        }
-        if let Some(gfx) = self.gfx.as_mut() {
-            for (id, doc, slots) in documents {
-                if id != active {
-                    gfx.add_canvas(id, &doc, slots);
-                }
-            }
-        }
 
         // A document from the command line, which is what a file association
         // amounts to once the shell has done its half. Here rather than where
@@ -7018,24 +7120,24 @@ impl ApplicationHandler<Wake> for UmberApp {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        // Drop the surface but keep editor state; Android tears the window
-        // down when backgrounded.
+        // Android, and nobody else. The window is going and the surface with
+        // it; the device, the layers and a floating transform stay, because
+        // none of them was ever the window's.
         //
-        // A floating transform does not survive it, and cannot: its pixels are
-        // in textures that go with the renderers. Dropped rather than
-        // committed, because committing needs the GPU that is being taken
-        // away — the same bargain the pixels themselves have always struck on
-        // this path.
-        //
-        // **A layer the float made for itself goes with it**, and this is the
-        // third of the three sites `Floating::made` claims cannot be missed —
-        // taking the float and dropping it is exactly how one is missed, and
-        // this line is what makes that claim true rather than hopeful. The
-        // pixels are lost either way, so a layer left behind would be an empty
-        // one named after words the artist never got to put down.
-        let float = self.editor.float.take();
-        self.editor.unmake_layer(float.and_then(|f| f.made));
-        self.gfx = None;
+        // Whatever the hand was doing ends here, as it does when a desktop
+        // window loses the keyboard: there may be no release coming.
+        self.finish_stroke();
+        self.editor.interrupt_path_gesture();
+        self.editor.touches.clear();
+        self.editor.pinch = None;
+        self.editor.interaction = Interaction::Idle;
+
+        self.save_before_background();
+
+        if let Some(gfx) = self.gfx.as_mut() {
+            gfx.surface = None;
+        }
+        self.repaint_at = None;
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -7979,7 +8081,7 @@ mod tests {
     ///
     /// The rule is `Floating::made`'s: a float carries the claim on its layer, so
     /// anything that takes the float and does not commit it owes the layer back.
-    /// There are exactly three such places and the scan names them, so a fourth
+    /// There are exactly two such places and the scan names them, so a fourth
     /// is a failure here rather than an empty layer nobody can account for.
     ///
     /// The sentinel is built with `concat!` because a scan that matches its own
@@ -8000,10 +8102,10 @@ mod tests {
             })
             .count();
         assert_eq!(
-            calls, 5,
+            calls, 4,
             "the number of places that give a placement's layer back moved. \
              They are: `finish_transform`'s `nowhere` gate, `cancel_transform`, \
-             `suspended`, and `place_text`'s two arms - the float it was refused \
+             and `place_text`'s two arms - the float it was refused \
              and the one `begin_float` cannot have failed to install. Adding a \
              path that takes `Editor::float` without committing means adding a \
              call and this count; losing one means an empty layer left in \
@@ -8012,7 +8114,6 @@ mod tests {
         for owner in [
             concat!("fn finish_", "transform"),
             concat!("fn cancel_", "transform"),
-            concat!("fn suspend", "ed"),
             concat!("fn place_", "text"),
         ] {
             assert!(

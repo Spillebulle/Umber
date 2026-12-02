@@ -1525,7 +1525,7 @@ fn import(state: &mut State, ed: &mut Editor) {
     // Every extension `umber_core::brushimport::read_file` claims, in one
     // filter first so that a folder of mixed formats — which is what a brush
     // pack actually is — can be selected in one go.
-    let Some(paths) = rfd::FileDialog::new()
+    let Some(paths) = crate::filedialog::FileDialog::new()
         .set_title("Import brushes")
         .add_filter(
             "Brush files",
@@ -1934,7 +1934,7 @@ fn choose_tip(state: &mut State, ed: &mut Editor, name: &str) {
 ///
 /// Blocking, like every other file dialog in this module.
 fn import_tip(state: &mut State, ed: &mut Editor) {
-    let Some(path) = rfd::FileDialog::new()
+    let Some(path) = crate::filedialog::FileDialog::new()
         .set_title("Choose a picture for the brush tip")
         .add_filter(
             "Pictures",

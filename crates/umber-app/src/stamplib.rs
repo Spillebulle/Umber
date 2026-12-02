@@ -1294,7 +1294,7 @@ fn footer(ui: &mut Ui, p: &Palette, ed: &mut Editor, state: &mut State, kind: Ki
 ///
 /// Blocking, like every other file dialog in the interface.
 fn import(ctx: &egui::Context, ed: &mut Editor, state: &mut State, kind: Kind) {
-    let Some(path) = rfd::FileDialog::new()
+    let Some(path) = crate::filedialog::FileDialog::new()
         .set_title(match kind {
             Kind::Stamps => "Choose a picture to use as a stamp",
             Kind::Papers => "Choose a picture to use as a paper",
