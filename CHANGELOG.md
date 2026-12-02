@@ -12,6 +12,38 @@ version here must match `workspace.package.version` in `Cargo.toml`; the test
 `the_changelog_describes_this_version` fails the build if it does not, so a
 release cannot be cut without notes.
 
+## 0.1.14
+
+Umber runs on Android tablets.
+
+### Added
+
+- **An Android version.** It is an `.apk` on the release page, for Android 9 and
+  newer on a 64-bit ARM device. It is the same Umber, with the same brushes and
+  the same files.
+- **It updates itself.** Umber tells you when there is a new version, downloads
+  it and hands it to Android, which asks before it installs anything.
+- **Opening, saving and exporting use Android's own file picker**, so a drawing
+  can go to the device, a card or whichever cloud folder you have there.
+- **Unsaved work is saved when you leave the app**, as long as autosaving is on.
+  Android may close an app it has put aside. If it closes Umber, a drawing you
+  never saved is offered back the next time.
+- **Undo and redo are buttons** at the top right on Android, and Back closes the
+  menu or the box in front.
+
+It has been tried on an emulator and not yet on a real tablet. If a pen
+misbehaves, **Settings, Input & pen** shows what it is sending.
+
+### Fixed
+
+- **Opening a picture no longer puts it at risk.** Saving a `.png`, `.psd`,
+  `.kra` or `.clip` you had opened wrote Umber's own format into that file, and
+  so did the autosave. Umber now leaves the file alone and asks where to save.
+  If one of yours no longer opens elsewhere, rename it to end in `.ora` and open
+  it in Umber: the drawing is in it.
+- **Short boxes are short again.** Since 0.1.13 notices, the About box and the
+  first-run question stretched to the height of the window.
+
 ## 0.1.13
 
 Pop-ups stay inside the window, and Umber will not close in the middle of a cut.
