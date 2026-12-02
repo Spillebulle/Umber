@@ -2638,10 +2638,9 @@ moves that block in and out of `Editor` wholesale.
   array. `Graphics::add_canvas` clones the pipeline handles out of the first
   renderer — do not let it recompile the shaders per document. Closing a tab
   must drop the renderer, or the textures are never given back.
-- **`resumed` rebuilds storage for every open document, not just the active
-  one.** That path is Android's: the surface dies on suspend and the session
-  survives it. Pixels do not survive, and never have; a document with no
-  renderer would be a blank window with no way out.
+- **`resumed` after a suspend makes a new surface and leaves the documents
+  alone.** That path is Android's: the surface dies with the window, and the
+  device, the renderers and the pixels in them do not.
 
 ### The document format
 
@@ -5665,16 +5664,33 @@ adding to it:
 
 ## Platform support
 
-Desktop (Windows/macOS/Linux) works. Android and iOS are architecturally
-prepared but have **no build scaffolding yet**:
+Desktop (Windows/macOS/Linux) works. Android is built and released as an
+`.apk`, and `docs/mobile.md` section 0 is how. **It has been run in an emulator
+and never on a device**, so claim nothing about pens, pressure or speed there.
+iOS has no build scaffolding; do not claim it works.
 
-- `umber-app` builds as a `cdylib` and has an `android_main` entry point.
 - Device limits are `downlevel_defaults`, so a desktop build cannot start
   depending on capabilities mobile GPUs will refuse.
-- `suspended()` drops the surface but keeps editor state, because Android
-  destroys the window when backgrounded.
-
-Do not claim mobile support works — it has never been built or run.
+- **`suspended()` drops the surface and nothing else.** The device and the
+  layers are not the window's and survive it. What does not survive is the
+  *process*, which Android ends without a word, so `suspended` also saves every
+  unsaved document through the autosave, bounded at 1.5 seconds because Java's
+  interface thread is waiting on it.
+- **A file dialog is `filedialog::FileDialog`, never `rfd`**, and a file written
+  to a path a save dialog gave has to go through `filedialog::deliver`. On
+  Android that path is a private copy, and without the delivery the artist's own
+  file is empty while Umber says it saved. Show a path with `filedialog::shown`.
+- **A dialog that can only fail there is not drawn**: `autosave::CAN_REVEAL` for
+  folders, and a folder picker.
+- **Java and Rust name each other by string.** `packaging/android/check.sh`
+  holds them together and has to learn any new call.
+- **An adaptive icon's layers must be shapes with a size.** A plain colour has
+  none, and it crashed the page in Android's Settings where somebody allows
+  Umber to install its updates.
+- **The release key is the one thing that cannot be replaced.** Android updates
+  a copy only with the key it was installed under. It is never in the
+  repository; `release-key.sha256` is its fingerprint and `build.sh` refuses a
+  package that does not carry it.
 
 ### Pressure
 
@@ -6553,6 +6569,7 @@ window nor a socket.
 | `.deb`, `.rpm`, AppImage, tarball | ✔ | ✔ |
 | Flatpak bundle | ✔ | — |
 | Arch `.pkg.tar.zst` | ✔ | — |
+| Android `.apk` | for the emulator only, not released | ✔ |
 
 - **macOS ships one universal binary**, built on Apple Silicon with the Intel
   slice cross-compiled and `lipo`'d in. There is no Intel runner job: GitHub is
