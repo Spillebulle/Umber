@@ -2648,6 +2648,10 @@ moves that block in and out of `Editor` wholesale.
 `docimport::openraster` reads it — the same reader that opens Krita's and
 MyPaint's files. `docs/document-format.md` has the whole argument.
 
+- **A document's own path is an `.ora` or nothing**, and `Session::open` is the
+  one door. Umber reads five formats and writes one. Until 0.1.14 a tab kept the
+  path of whatever it was opened from, so Save and the autosave, which asks
+  nobody, put an OpenRaster archive inside the artist's `.psd` or `.png`.
 - **There must never be a second ORA reader.** The point of choosing a format
   Umber already read is that saving and opening share one decoder. A "native"
   path that parsed `stack.xml` again would be the exact drift this avoids.
@@ -5680,6 +5684,13 @@ iOS has no build scaffolding; do not claim it works.
   to a path a save dialog gave has to go through `filedialog::deliver`. On
   Android that path is a private copy, and without the delivery the artist's own
   file is empty while Umber says it saved. Show a path with `filedialog::shown`.
+- **A copy there is dated 1970 until `deliver` has sent it out whole**, because
+  recovery decides whether the artist's own file is newer than the autosave by
+  that date.
+- **No picker from a key event.** winit delivers one from inside the read of the
+  input queue, which the picker has to read itself, so the command is queued for
+  the next frame. winit reports no modifiers there either; `modifiers_after`
+  works them out from the keys.
 - **A dialog that can only fail there is not drawn**: `autosave::CAN_REVEAL` for
   folders, and a folder picker.
 - **Java and Rust name each other by string.** `packaging/android/check.sh`

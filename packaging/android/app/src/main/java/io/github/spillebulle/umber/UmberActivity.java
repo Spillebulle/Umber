@@ -11,6 +11,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
+import android.os.SystemClock;
 import android.provider.OpenableColumns;
 import android.util.Log;
 import android.view.View;
@@ -24,8 +25,10 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * The half of Umber that only Java can do: pickers, links and the installer.
@@ -47,11 +50,14 @@ public final class UmberActivity extends NativeActivity {
     private static final int READ = Intent.FLAG_GRANT_READ_URI_PERMISSION;
     private static final int WRITE = Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
 
-    /** How long a copy is kept after it was last written. Sixty days. */
-    private static final long KEEP_MILLIS = 60L * 24 * 60 * 60 * 1000;
+    /** How long a copy is kept after it was last written. Two weeks. */
+    private static final long KEEP_MILLIS = 14L * 24 * 60 * 60 * 1000;
 
     /** Guards "result", which is written here and taken by the Rust thread. */
     private final Object lock = new Object();
+
+    /** Held for the length of a copy out: a save and an autosave are two threads. */
+    private final Object delivering = new Object();
 
     /** The paths picked, one per line. Empty for "cancelled", null for "not yet". */
     private String result;
@@ -78,10 +84,17 @@ public final class UmberActivity extends NativeActivity {
      * The process goes with the activity. The Rust event loop can be made once in
      * the life of a process, so an activity started again in this one would be a
      * window with nothing behind it.
+     *
+     * NativeActivity's own onDestroy is not called. It waits for the Rust thread
+     * to end, and that one does not end because Android asks.
      */
     @Override
+    @SuppressWarnings("MissingSuperCall")
     protected void onDestroy() {
-        super.onDestroy();
+        // What was unsaved went to the autosave's writer a moment ago, and the
+        // window is already gone. isFinishing() cannot tell a drawing put away
+        // from the list of recent apps from one the artist closed.
+        SystemClock.sleep(2000);
         Process.killProcess(Process.myPid());
     }
 
@@ -127,16 +140,27 @@ public final class UmberActivity extends NativeActivity {
 
     /**
      * Copy a file back to where it was picked. An empty answer is success, and a
-     * path nothing was picked for is already where it belongs.
+     * path outside the copies is already where it belongs.
+     *
+     * The copy is dated 1970 until it has gone out whole. Recovery offers an
+     * autosave that is newer than the artist's own file, and takes that file's
+     * date from here, so a copy that never left must not look like a save.
      */
     public String deliver(String path) {
         String original = originals().getString(path, null);
         if (original == null) {
-            return "";
+            return path.startsWith(documents().getPath() + "/")
+                    ? "Umber no longer knows where that file belongs. Use Save as."
+                    : "";
         }
+        File copy = new File(path);
         Uri uri = Uri.parse(original);
         try {
-            copyOut(new File(path), uri);
+            synchronized (delivering) {
+                copy.setLastModified(0);
+                copyOut(copy, uri);
+                copy.setLastModified(System.currentTimeMillis());
+            }
             return "";
         } catch (SecurityException e) {
             Log.e(TAG, "no leave to write " + uri, e);
@@ -367,6 +391,7 @@ public final class UmberActivity extends NativeActivity {
         long oldest = System.currentTimeMillis() - KEEP_MILLIS;
         SharedPreferences originals = originals();
         SharedPreferences.Editor edit = originals.edit();
+        Set<String> gone = new HashSet<>();
         for (File dir : dirs) {
             File[] found = dir.listFiles();
             File[] files = found == null ? new File[0] : found;
@@ -380,14 +405,20 @@ public final class UmberActivity extends NativeActivity {
             for (File file : files) {
                 String uri = originals.getString(file.getPath(), null);
                 if (uri != null) {
-                    giveBackLeave(Uri.parse(uri));
+                    gone.add(uri);
                     edit.remove(file.getPath());
                 }
                 file.delete();
             }
             dir.delete();
         }
-        edit.apply();
+        edit.commit();
+        // One file may have been picked more than once, and a copy that stays
+        // still needs the leave.
+        gone.removeAll(originals.getAll().values());
+        for (String uri : gone) {
+            giveBackLeave(Uri.parse(uri));
+        }
     }
 
     private void giveBackLeave(Uri uri) {

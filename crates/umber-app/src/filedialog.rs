@@ -61,6 +61,16 @@ pub fn shown(path: &Path) -> String {
     }
 }
 
+/// A folder Umber keeps something in, as the interface shows it. Android's are
+/// Umber's own, and nobody else can open them.
+pub fn shown_folder(path: &Path) -> String {
+    if cfg!(target_os = "android") {
+        "Umber's own storage".to_owned()
+    } else {
+        path.display().to_string()
+    }
+}
+
 /// What a picker is asked to show for a set of extensions.
 ///
 /// Android filters on a MIME type and knows none for `.ora`, `.kra`, `.clip` or

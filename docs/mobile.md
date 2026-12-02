@@ -85,7 +85,11 @@ the artist chose. Every caller of a save dialog does, before it says it worked.
 Android may end an application it has put in the background, and says nothing.
 So `suspended` saves every unsaved document there and then, by the autosave's own
 route, for at most a second and a half, because Java's interface thread is
-waiting. What was never saved to a file is offered back on the next start. The
+waiting. The same happens before a picker goes up, which is another application
+and blocks the thread that would have saved. What was never saved to a file is
+offered back on the next start. It is the autosave, so it does nothing where the
+artist has switched that off, and a floating transform or a path being drawn is
+not in it. The
 device, the layers and a floating transform survive the window going; only the
 surface is dropped.
 

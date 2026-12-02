@@ -1947,7 +1947,7 @@ fn import_tip(state: &mut State, ed: &mut Editor) {
     };
 
     let read = std::fs::read(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| format!("{}: {e}", crate::filedialog::shown(&path)))
         .and_then(|bytes| TipMask::from_picture(&bytes).map_err(|e| e.to_string()));
     match read {
         Ok((mask, reading)) => {
@@ -2956,7 +2956,7 @@ fn browser_footer(ui: &mut Ui, p: &Palette, ed: &Editor, state: &State) {
     let saved = ed.presets.len().saturating_sub(state.index.shipped);
     let path = state
         .dir()
-        .map_or_else(|| "nowhere".to_owned(), |path| path.display().to_string());
+        .map_or_else(|| "nowhere".to_owned(), crate::filedialog::shown_folder);
     ui.horizontal(|ui| {
         ui.add(
             egui::Label::new(

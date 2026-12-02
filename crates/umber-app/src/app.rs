@@ -347,6 +347,10 @@ pub struct UmberApp {
     /// the control flow needs the [`ActiveEventLoop`], which only the handler
     /// methods are given.
     repaint_at: Option<std::time::Instant>,
+    /// See [`UmberApp::file_command_from_key`].
+    queued_file_command: Option<FileCommand>,
+    /// Whether a dialog was up on the last frame.
+    was_obscured: bool,
     /// Where a press landed that was *outside* the floating transform's box, in
     /// physical window pixels — for as long as it might still turn out to have
     /// been a click rather than a rotation.
@@ -560,6 +564,8 @@ impl UmberApp {
             applied_theme: None,
             bindings: shortcuts::defaults(),
             repaint_at: None,
+            queued_file_command: None,
+            was_obscured: false,
             put_down_at: None,
             sysclip: sysclip::Board::default(),
             picked_at: None,
@@ -3553,16 +3559,12 @@ impl UmberApp {
         };
 
         match action {
-            Action::Save => {
-                self.save_document(false);
-            }
-            Action::SaveAs => {
-                self.save_document(true);
-            }
+            Action::Save => self.file_command_from_key(FileCommand::Save),
+            Action::SaveAs => self.file_command_from_key(FileCommand::SaveAs),
             // Only the dialog. The chord asks the question; it does not write a
             // file behind the artist's back.
             Action::Export => self.editor.export_form.open = true,
-            Action::ExportPrintSheet => self.export_print_sheet(),
+            Action::ExportPrintSheet => self.file_command_from_key(FileCommand::PrintSheet),
             // Only the dialog, for Export's reason.
             Action::SendToCutter => self.editor.open_cutter(),
             Action::ToggleSheetMarks => self.editor.toggle_sheet_marks(),
@@ -4112,6 +4114,39 @@ impl UmberApp {
         crate::autosave::interrupt(&mut self.editor.autosave, canvases, id);
     }
 
+    /// Save what is unsaved before a file picker goes up, where the picker is
+    /// another application in front of this one. It blocks the thread
+    /// [`Self::suspended`] would have saved from.
+    fn save_before_picker(&mut self) {
+        if cfg!(target_os = "android") {
+            self.save_before_background();
+        }
+    }
+
+    /// A command that raises a file picker.
+    fn file_command(&mut self, command: FileCommand) {
+        match command {
+            FileCommand::Save => {
+                self.save_document(false);
+            }
+            FileCommand::SaveAs => {
+                self.save_document(true);
+            }
+            FileCommand::PrintSheet => self.export_print_sheet(),
+        }
+    }
+
+    /// Android delivers a key from inside the read of its input queue, and a
+    /// picker has to read that queue itself while it is up. So there the command
+    /// waits for the frame the key asks for.
+    fn file_command_from_key(&mut self, command: FileCommand) {
+        if cfg!(target_os = "android") {
+            self.queued_file_command = Some(command);
+        } else {
+            self.file_command(command);
+        }
+    }
+
     /// Get every unsaved document off the graphics card and to the autosave's
     /// writer, before the platform stops running us.
     ///
@@ -4164,6 +4199,7 @@ impl UmberApp {
         // round them would write a file that disagreed with the screen. Put
         // them down first, which is what the artist meant by saving.
         self.finish_transform();
+        self.save_before_picker();
         let id = self.editor.session.active_id();
         // An autosave already reading this document would land on the file
         // about to be written, a stroke or two behind it. The explicit save
@@ -4178,11 +4214,7 @@ impl UmberApp {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default(),
-                    None => format!(
-                        "{}.{}",
-                        self.editor.session.active_title(),
-                        docformat::EXTENSION
-                    ),
+                    None => suggested_name(self.editor.session.active_title()),
                 };
                 let Some(picked) = crate::filedialog::FileDialog::new()
                     .set_title(if always_ask {
@@ -4388,6 +4420,7 @@ impl UmberApp {
             return;
         }
 
+        self.save_before_picker();
         let Some(picked) = crate::filedialog::FileDialog::new()
             .set_title(format!("Export {}", options.format.label()))
             .add_filter(options.format.filter(), options.format.extensions())
@@ -4482,6 +4515,7 @@ impl UmberApp {
             return;
         }
 
+        self.save_before_picker();
         let Some(picked) = crate::filedialog::FileDialog::new()
             .set_title("Export print sheet")
             .add_filter("PDF", &["pdf"])
@@ -4725,6 +4759,13 @@ impl UmberApp {
         // Recording those would pin the row to one answer for ever.
         let obscured = gfx.egui_ctx.memory(|m| m.top_modal_layer().is_some());
         self.editor.input.note_cursor(hide_cursor, obscured);
+        // Importing a brush, a palette or a theme starts from a dialog, and on
+        // Android its picker is another application. Nothing in the interface
+        // can save first, so the work is saved as the dialog goes up.
+        if cfg!(target_os = "android") && obscured && !self.was_obscured {
+            self.editor.autosave.all_due(std::time::Instant::now());
+        }
+        self.was_obscured = obscured;
 
         // What egui itself wants next, which is the *only* thing that should
         // schedule a frame with no input behind it.
@@ -5218,6 +5259,9 @@ impl UmberApp {
         if actions.export_print_sheet {
             self.export_print_sheet();
         }
+        if let Some(command) = self.queued_file_command.take() {
+            self.file_command(command);
+        }
         if actions.save {
             self.save_document(false);
         }
@@ -5631,6 +5675,7 @@ impl UmberApp {
     /// Open a document written by another application.
     fn open_file(&mut self) {
         let extensions = umber_core::docimport::supported_extensions();
+        self.save_before_picker();
         let Some(path) = crate::filedialog::FileDialog::new()
             .set_title("Open document")
             // Built from the importer's own list rather than typed out again,
@@ -6364,6 +6409,25 @@ impl UmberApp {
     fn dispatch_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         #[cfg(target_os = "android")]
         let event = back_is_escape(event);
+        // winit reports the modifiers everywhere but here, where they arrive as
+        // keys and nothing else. Said first, so that the key that follows finds
+        // them held.
+        #[cfg(target_os = "android")]
+        {
+            let held = match &event {
+                WindowEvent::KeyboardInput { event: key, .. } => match key.physical_key {
+                    PhysicalKey::Code(code) => {
+                        modifiers_after(self.modifiers, code, key.state.is_pressed())
+                    }
+                    PhysicalKey::Unidentified(_) => self.modifiers,
+                },
+                WindowEvent::Focused(false) => ModifiersState::empty(),
+                _ => self.modifiers,
+            };
+            if held != self.modifiers {
+                self.dispatch_window_event(event_loop, WindowEvent::ModifiersChanged(held.into()));
+            }
+        }
         let Some(gfx) = self.gfx.as_mut() else { return };
 
         let response = gfx.egui_state.on_window_event(&gfx.window, &event);
@@ -7157,6 +7221,25 @@ impl ApplicationHandler<Wake> for UmberApp {
     }
 }
 
+/// What is held once `code` has gone down or come up.
+#[cfg(any(target_os = "android", test))]
+fn modifiers_after(
+    mut held: ModifiersState,
+    code: winit::keyboard::KeyCode,
+    pressed: bool,
+) -> ModifiersState {
+    use winit::keyboard::KeyCode;
+    let which = match code {
+        KeyCode::ControlLeft | KeyCode::ControlRight => ModifiersState::CONTROL,
+        KeyCode::ShiftLeft | KeyCode::ShiftRight => ModifiersState::SHIFT,
+        KeyCode::AltLeft | KeyCode::AltRight => ModifiersState::ALT,
+        KeyCode::SuperLeft | KeyCode::SuperRight => ModifiersState::SUPER,
+        _ => return held,
+    };
+    held.set(which, pressed);
+    held
+}
+
 /// Android's Back, as the Escape it means here: it shuts the menu or the dialog
 /// in front and lets go of what is in hand. With nothing to let go of it does
 /// nothing, so a swipe from the edge of the glass cannot close a painting.
@@ -7180,6 +7263,33 @@ fn wipe_new_layers(editor: &mut Editor, gfx: &mut Graphics) {
             canvas.clear_layer(&gfx.gpu.queue, slot);
         }
     });
+}
+
+/// The keyboard commands that raise a file picker.
+#[derive(Clone, Copy)]
+enum FileCommand {
+    Save,
+    SaveAs,
+    PrintSheet,
+}
+
+/// What a document with no file of its own is offered to be saved as.
+///
+/// One opened out of another format is called by that file's name, so its
+/// extension comes off: `photo.png` is offered as `photo.ora`. Any other dot in
+/// a title is part of the title.
+fn suggested_name(title: &str) -> String {
+    let path = Path::new(title);
+    let read_from = path.extension().is_some_and(|e| {
+        umber_core::docimport::supported_extensions()
+            .iter()
+            .any(|known| e.eq_ignore_ascii_case(known))
+    });
+    let stem = match path.file_stem() {
+        Some(stem) if read_from => stem.to_string_lossy(),
+        _ => title.into(),
+    };
+    format!("{stem}.{}", docformat::EXTENSION)
 }
 
 /// The file's own name, for a message written to the user.
@@ -7344,10 +7454,7 @@ impl docformat::Canvases for SaveSource<'_> {
 /// a deliberate `sketch.v2` into `sketch.ora`, quietly renaming the file the
 /// user asked for.
 fn with_extension(path: PathBuf) -> PathBuf {
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case(docformat::EXTENSION))
-    {
+    if docformat::is_named_as_document(&path) {
         return path;
     }
     let mut name = path.into_os_string();
@@ -9472,6 +9579,33 @@ mod tests {
                 combined_selection_op(true, true, setting),
                 SelectionOp::Intersect
             );
+        }
+    }
+
+    #[test]
+    fn a_modifier_is_held_from_its_key_going_down_to_its_coming_up() {
+        use winit::keyboard::KeyCode;
+        let none = ModifiersState::empty();
+        let ctrl = modifiers_after(none, KeyCode::ControlLeft, true);
+        assert_eq!(ctrl, ModifiersState::CONTROL);
+        // Another key changes nothing, and nor does a second modifier's going.
+        assert_eq!(modifiers_after(ctrl, KeyCode::KeyZ, true), ctrl);
+        let both = modifiers_after(ctrl, KeyCode::ShiftRight, true);
+        assert_eq!(both, ModifiersState::CONTROL | ModifiersState::SHIFT);
+        assert_eq!(modifiers_after(both, KeyCode::ShiftRight, false), ctrl);
+        assert_eq!(modifiers_after(ctrl, KeyCode::ControlLeft, false), none);
+    }
+
+    #[test]
+    fn a_document_out_of_another_format_is_offered_an_ora_name() {
+        for (title, offered) in [
+            ("Untitled 2", "Untitled 2.ora"),
+            ("photo.png", "photo.ora"),
+            ("Page.CLIP", "Page.ora"),
+            ("hands.ora", "hands.ora"),
+            ("sketch.v2", "sketch.v2.ora"),
+        ] {
+            assert_eq!(suggested_name(title), offered);
         }
     }
 
