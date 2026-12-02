@@ -9,10 +9,13 @@
 !/assets/brushes/LICENSES.md
 
 # Android
-/platform/android/.gradle
-/platform/android/build
-/platform/android/local.properties
-/platform/android/app/build
+/packaging/android/.gradle
+/packaging/android/build
+/packaging/android/app/build
+/packaging/android/local.properties
+# The key every release is signed with. It is never in a repository.
+*.jks
+*.keystore
 
 # iOS / Xcode
 /platform/ios/build

@@ -1,0 +1,69 @@
+plugins {
+    id 'com.android.application'
+}
+
+// The version is the workspace's, read rather than repeated. Android compares
+// the *code*, so it has to rise with every release: 0.1.14 is 114.
+def found = rootProject.file('../../Cargo.toml').text =~ /(?m)^version = "(\d+)\.(\d+)\.(\d+)"/
+if (!found.find()) {
+    throw new GradleException('no version in Cargo.toml')
+}
+def major = found.group(1) as int
+def minor = found.group(2) as int
+def patch = found.group(3) as int
+
+// Where `build.sh` put `<abi>/libumber_app.so`.
+def libs = providers.gradleProperty('umberLibs').get()
+
+// The key every release is signed with. Android installs an update only over a
+// copy signed by the same one, so it can never change. Absent, the package is
+// signed with the machine's own debug key, which is right for trying it out and
+// can never be a release: see `build.sh`.
+def keystore = System.getenv('ANDROID_KEYSTORE_FILE')
+
+android {
+    namespace = 'io.github.spillebulle.umber'
+    compileSdk = 36
+    ndkVersion = '28.2.13676358'
+
+    defaultConfig {
+        // One name across every platform: `taskbar::APP_ID`.
+        applicationId = 'io.github.spillebulle.umber'
+        // Android 9.
+        minSdk = 28
+        // Not 35, which draws the window under the system bars and the camera
+        // cutout whatever it asks for. Nothing in Umber leaves room for either.
+        targetSdk = 34
+        versionName = "${major}.${minor}.${patch}"
+        versionCode = major * 10000 + minor * 100 + patch
+    }
+
+    sourceSets {
+        main {
+            jniLibs.srcDirs = [libs]
+        }
+    }
+
+    signingConfigs {
+        release {
+            if (keystore) {
+                storeFile = new File(keystore)
+                storePassword = System.getenv('ANDROID_KEYSTORE_PASSWORD')
+                keyAlias = System.getenv('ANDROID_KEY_ALIAS')
+                keyPassword = System.getenv('ANDROID_KEY_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled = false
+            signingConfig = keystore ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}

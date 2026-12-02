@@ -122,7 +122,15 @@ pub fn show(root: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
     }
 
     match act {
-        Some(Act::Install) => ed.updates.install_offered(),
+        Some(Act::Install) => {
+            // Android ends Umber to replace it, and its own question sits over
+            // the window without sending it to the background, so nothing else
+            // would be saved on the way out. The download is time enough.
+            if cfg!(target_os = "android") {
+                ed.autosave.all_due(now);
+            }
+            ed.updates.install_offered();
+        }
         Some(Act::NotNow) => ed.updates.dismiss(),
         Some(Act::Never) => {
             ed.updates.never_ask_again();

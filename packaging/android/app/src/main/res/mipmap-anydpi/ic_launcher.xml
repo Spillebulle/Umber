@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Umber's mark is a plain ochre tile, and the launcher cuts the shape. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_background" />
+    <foreground android:drawable="@drawable/ic_foreground" />
+</adaptive-icon>
