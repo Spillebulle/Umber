@@ -794,7 +794,7 @@ impl Recoverable {
         match &self.original {
             Some(path) => format!(
                 "Save writes back to {}. Nothing is written there until you do.",
-                path.display(),
+                crate::filedialog::shown(path),
             ),
             None => {
                 "This document had never been saved, so Save will ask where to put it.".to_string()
@@ -887,7 +887,13 @@ pub fn offer_from(
             }
             continue;
         };
-        let original = doc.path.as_deref().map(PathBuf::from);
+        // A marker an older build wrote may name the file another format was
+        // read from, which is not one to save over. See `Session::open`.
+        let original = doc
+            .path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| docformat::is_named_as_document(p));
         // The painter's own file already holds everything this copy does, so
         // there is nothing to offer. Not silence about lost work: whatever was
         // painted after both were written is in neither, and no copy exists
@@ -2769,9 +2775,13 @@ fn write_internal(
     if let Some(dir) = path.parent()
         && let Err(e) = std::fs::create_dir_all(dir)
     {
-        return Err(format!("{} could not be created: {e}", dir.display()));
+        return Err(format!(
+            "{} could not be created: {e}",
+            crate::filedialog::shown(dir)
+        ));
     }
-    docformat::save_from(path, document, source).map_err(|e| format!("{}: {e}", path.display()))?;
+    docformat::save_from(path, document, source)
+        .map_err(|e| format!("{}: {e}", crate::filedialog::shown(path)))?;
     log::debug!("autosave copy at {}", path.display());
     Ok(())
 }
@@ -5790,6 +5800,23 @@ mod tests {
         let (found, at_risk) = offer_from(&record, noon(), Path::new(COPIES), &read);
         assert!(found.is_empty(), "{found:?}");
         assert!(at_risk.is_empty());
+    }
+
+    /// A picture opened out of another format is not the document's own file,
+    /// so it neither stands in for the copy nor is written back to.
+    #[test]
+    fn a_file_of_another_format_is_never_the_one_a_recovery_saves_to() {
+        let copy = "/data/autosave/hands-2222222222222222.ora";
+        let record = record_of(vec![marked(
+            "hands.psd",
+            Some("/work/hands.psd"),
+            Some(copy),
+            true,
+        )]);
+        let read = readings(&[(copy, noon()), ("/work/hands.psd", noon())]);
+        let (found, _) = offer_from(&record, noon(), Path::new(COPIES), &read);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].original, None);
     }
 
     /// And its opposite: a copy written after the last Save is the only thing

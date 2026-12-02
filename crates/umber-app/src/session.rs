@@ -309,7 +309,12 @@ impl Session {
     /// `live` is the state of the document being left behind; it is parked in
     /// the tab it belongs to. The new tab becomes active with no parked state
     /// of its own, which is the invariant the module docs describe.
+    ///
+    /// `path` is kept only where it names a file Umber could write. A document
+    /// read out of a `.psd` or a `.png` has none of its own: Save asks, and the
+    /// autosave, which overwrites without asking, has nothing to overwrite.
     pub fn open(&mut self, title: String, path: Option<PathBuf>, live: DocumentState) -> DocId {
+        let path = path.filter(|p| umber_core::docformat::is_named_as_document(p));
         self.park_active(live);
         let id = self.mint_id();
         self.tabs.push(Tab {
@@ -512,6 +517,19 @@ mod tests {
         session.open(name, None, state(8));
         session.remove(1).unwrap();
         assert_eq!(session.next_untitled_title(), "Untitled 3");
+    }
+
+    /// Umber reads five formats and writes one. A document that kept the path of
+    /// a `.psd` would have it overwritten by the first autosave.
+    #[test]
+    fn only_a_file_umber_writes_is_a_documents_own() {
+        for ext in umber_core::docimport::supported_extensions() {
+            let mut session = Session::default();
+            let path = PathBuf::from(format!("/work/hands.{ext}"));
+            session.open(format!("hands.{ext}"), Some(path.clone()), state(8));
+            let kept = (*ext == "ora").then_some(path);
+            assert_eq!(session.active_tab().path, kept, "{ext}");
+        }
     }
 
     #[test]
