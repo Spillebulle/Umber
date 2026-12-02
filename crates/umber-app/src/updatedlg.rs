@@ -230,7 +230,7 @@ fn offer(
     ui.add_space(14.0);
     unsigned_footnote(ui, p);
     ui.add_space(12.0);
-    actions_row(ui, |ui| {
+    tabs::actions_row(ui, |ui| {
         // Right to left, so the action that carries the dialog is drawn first
         // and lands rightmost.
         if actions.update_now {
@@ -355,7 +355,7 @@ fn working(
     );
 
     ui.add_space(16.0);
-    actions_row(ui, |ui| {
+    tabs::actions_row(ui, |ui| {
         // Only while stopping is free. From the unpack onwards a stop could
         // land mid-swap, and a half-replaced binary is the one outcome that
         // costs somebody their installation — so the control comes off the
@@ -442,7 +442,7 @@ fn done(
     }
 
     ui.add_space(16.0);
-    actions_row(ui, |ui| {
+    tabs::actions_row(ui, |ui| {
         if countdown.running() {
             if button.is_some_and(|button| tabs::button(ui, p, button, true)) {
                 *act = Some(Act::Finish);
@@ -484,7 +484,7 @@ fn stopped(ui: &mut egui::Ui, p: &Palette, act: &mut Option<Act>) {
          Umber is exactly as it was.",
     );
     ui.add_space(16.0);
-    actions_row(ui, |ui| {
+    tabs::actions_row(ui, |ui| {
         if tabs::button(ui, p, "Close", true) {
             *act = Some(Act::NotNow);
         }
@@ -511,7 +511,7 @@ fn failed(ui: &mut egui::Ui, p: &Palette, message: &str, act: &mut Option<Act>) 
         .wrap(),
     );
     ui.add_space(16.0);
-    actions_row(ui, |ui| {
+    tabs::actions_row(ui, |ui| {
         if tabs::button(ui, p, "Close", true) {
             *act = Some(Act::NotNow);
         }
@@ -527,20 +527,6 @@ fn failed(ui: &mut egui::Ui, p: &Palette, message: &str, act: &mut Option<Act>) 
 // ---------------------------------------------------------------------------
 // Small pieces
 // ---------------------------------------------------------------------------
-
-/// The strip of buttons at the foot of a screen, laid out right to left so the
-/// action that carries the dialog lands rightmost.
-///
-/// Wrapped in a `horizontal`, which is the idiom `canvasdlg.rs` uses and is not
-/// decoration: a bare `right_to_left` layout with a centred cross axis takes the
-/// *whole* of the modal's remaining height, which on the short screens here
-/// stretched the dialog to the height of the window and left the buttons
-/// floating in the middle of it.
-fn actions_row(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), body);
-    });
-}
 
 /// The dialog's heading, with the mark every update screen carries.
 fn title(ui: &mut egui::Ui, p: &Palette, line: &str) {

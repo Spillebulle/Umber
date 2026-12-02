@@ -90,7 +90,7 @@ fn first_run_notice(root: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
             ui.add_space(8.0);
             body(ui, p, SETTINGS_NOTE);
             ui.add_space(14.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            tabs::actions_row(ui, |ui| {
                 if tabs::button(ui, p, "Check for updates", true) {
                     answered = Some(true);
                 }
@@ -167,7 +167,7 @@ fn dialog(root: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
             update_section(ui, p, ed);
 
             ui.add_space(14.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            tabs::actions_row(ui, |ui| {
                 if tabs::button(ui, p, "Close", true) {
                     close = true;
                 }
