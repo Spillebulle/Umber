@@ -93,6 +93,8 @@ pub enum AssetKind {
     Tarball { suffix: &'static str },
     /// `Umber-<version>-<arch>.AppImage` — the whole application, one file.
     AppImage { suffix: &'static str },
+    /// `umber-<version>-android-arm64.apk`.
+    Apk { suffix: &'static str },
 }
 
 impl AssetKind {
@@ -107,7 +109,8 @@ impl AssetKind {
             Self::Msi { suffix }
             | Self::WindowsZip { suffix }
             | Self::Tarball { suffix }
-            | Self::AppImage { suffix } => suffix,
+            | Self::AppImage { suffix }
+            | Self::Apk { suffix } => suffix,
         };
         name.ends_with(suffix)
     }
@@ -157,6 +160,17 @@ pub fn wanted_asset(kind: &InstallKind, os: Os, arch: Arch) -> Option<AssetKind>
                     Arch::Aarch64 => "-aarch64-unknown-linux-gnu.tar.gz",
                 },
             }),
+            // A copy on Android is never a portable one. See `install::detect`.
+            Os::Android => None,
+        },
+
+        // One package, for the one architecture tablets and phones are. An
+        // x86-64 build exists for the emulator and is not published.
+        InstallKind::Apk => match arch {
+            Arch::Aarch64 => Some(AssetKind::Apk {
+                suffix: "-android-arm64.apk",
+            }),
+            Arch::X86_64 => None,
         },
 
         // A package manager's, or somewhere Umber cannot place itself. There is
@@ -251,6 +265,7 @@ mod tests {
         "html_url": "https://github.com/Spillebulle/umber/releases/tag/v0.0.10",
         "body": "The tenth.\n",
         "assets": [
+          { "name": "umber-0.0.10-android-arm64.apk", "size": 9, "browser_download_url": "https://github.com/x/umber-0.0.10-android-arm64.apk" },
           { "name": "umber-0.0.10-x64.msi", "size": 10, "browser_download_url": "https://github.com/x/umber-0.0.10-x64.msi" },
           { "name": "umber-0.0.10-arm64.msi", "size": 11, "browser_download_url": "https://github.com/x/umber-0.0.10-arm64.msi" },
           { "name": "umber-0.0.10-x86_64-pc-windows-msvc.zip", "size": 12, "browser_download_url": "https://github.com/x/umber-0.0.10-x86_64-pc-windows-msvc.zip" },
@@ -349,7 +364,13 @@ mod tests {
     fn each_platform_and_architecture_picks_its_own_asset() {
         let release = newest_of(FIXTURE);
         let appimage = InstallKind::AppImage(PathBuf::from("/home/a/Umber.AppImage"));
-        let cases: [(&InstallKind, Os, Arch, &str); 9] = [
+        let cases: [(&InstallKind, Os, Arch, &str); 10] = [
+            (
+                &InstallKind::Apk,
+                Os::Android,
+                Arch::Aarch64,
+                "umber-0.0.10-android-arm64.apk",
+            ),
             (
                 &InstallKind::Msi,
                 Os::Windows,

@@ -21,6 +21,11 @@
 //! elevating on its own and keeping its own record straight. What Umber must
 //! *not* do is edit files under Program Files itself.
 //!
+//! The APK is the same arrangement on Android: the system owns the files, and
+//! the mechanism is to hand its own installer a newer package. It asks the
+//! artist, and it refuses a package that does not carry the key the installed
+//! copy does.
+//!
 //! Everything here is decided by [`detect`], which is a pure function of a
 //! [`Probe`] — the executable's path, the environment and a "does this path
 //! exist" predicate. That is what lets the Linux and macOS answers be tested on
@@ -36,6 +41,7 @@ pub enum Os {
     /// Spelt `Mac` rather than `MacOs`, which would repeat the enum's own name.
     Mac,
     Linux,
+    Android,
 }
 
 impl Os {
@@ -44,6 +50,8 @@ impl Os {
         Os::Windows
     } else if cfg!(target_os = "macos") {
         Os::Mac
+    } else if cfg!(target_os = "android") {
+        Os::Android
     } else {
         Os::Linux
     };
@@ -234,6 +242,10 @@ pub enum InstallKind {
     /// Installed by the Windows MSI. Updated by handing `msiexec` a newer one,
     /// never by writing into Program Files.
     Msi,
+    /// Installed on Android. Updated by handing the system's own installer a
+    /// newer package, which is the only way an application there may be
+    /// replaced at all.
+    Apk,
     /// Owned by a package manager. Umber says so and stays out of the way.
     Managed(Manager),
     /// Umber could not work out where it is — `current_exe` failed, or the
@@ -245,7 +257,10 @@ pub enum InstallKind {
 impl InstallKind {
     /// Whether Umber may update this installation itself.
     pub fn is_self_updatable(&self) -> bool {
-        matches!(self, Self::Portable | Self::AppImage(_) | Self::Msi)
+        match self {
+            Self::Portable | Self::AppImage(_) | Self::Msi | Self::Apk => true,
+            Self::Managed(_) | Self::Unknown => false,
+        }
     }
 
     /// How the About dialog names it.
@@ -254,6 +269,7 @@ impl InstallKind {
             Self::Portable => "a portable archive".to_string(),
             Self::AppImage(_) => "an AppImage".to_string(),
             Self::Msi => "the Windows installer".to_string(),
+            Self::Apk => "an Android package".to_string(),
             Self::Managed(m) => format!("a package managed by {}", m.label()),
             Self::Unknown => "an unrecognised location".to_string(),
         }
@@ -267,7 +283,7 @@ impl InstallKind {
     /// have to go and interpret.
     pub fn cannot_update(&self, version: &Version, arch: Option<Arch>) -> Option<String> {
         match self {
-            Self::Portable | Self::AppImage(_) | Self::Msi => None,
+            Self::Portable | Self::AppImage(_) | Self::Msi | Self::Apk => None,
             Self::Managed(m) => Some(format!(
                 "This copy was installed by {}, which keeps its own record of \
                  every file it owns. Umber will not write over that: the next \
@@ -328,6 +344,13 @@ fn has_pacman_archive(conf: &str) -> bool {
 
 /// Work out how this copy was installed.
 pub fn detect(probe: &Probe<'_>) -> InstallKind {
+    // There is one way onto an Android machine, and nothing below means
+    // anything there: the executable is the system's own `app_process` whatever
+    // is installed.
+    if probe.os == Os::Android {
+        return InstallKind::Apk;
+    }
+
     // Flatpak first, and before anything that looks at paths. Inside the
     // sandbox the executable is at `/app/bin/umber`, which is a system path
     // like any other and would otherwise be classified by whichever package
@@ -403,6 +426,9 @@ pub fn detect(probe: &Probe<'_>) -> InstallKind {
             }
             InstallKind::Managed(linux_manager(probe))
         }
+
+        // Answered at the top.
+        Os::Android => InstallKind::Apk,
     }
 }
 
@@ -514,7 +540,7 @@ fn parent_dir(os: Os, exe: &Path) -> Option<PathBuf> {
             let folded = fold_windows(exe);
             folded.parent().map(Path::to_path_buf)
         }
-        Os::Mac | Os::Linux => exe.parent().map(Path::to_path_buf),
+        Os::Mac | Os::Linux | Os::Android => exe.parent().map(Path::to_path_buf),
     }
 }
 
@@ -522,6 +548,17 @@ fn parent_dir(os: Os, exe: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// Android runs every application inside `/system/bin/app_process64`, which
+    /// read as a Linux path is a file some package manager owns.
+    #[test]
+    fn an_android_copy_is_an_apk_wherever_its_process_says_it_is() {
+        let env = HashMap::new();
+        for exe in [Some("/system/bin/app_process64"), None] {
+            let p = probe(Os::Android, exe, &env, &["/var/lib/dpkg/status"]);
+            assert_eq!(detect(&p), InstallKind::Apk);
+        }
+    }
 
     /// A probe over two fixed tables, so a whole imaginary machine is three
     /// lines of test.
@@ -867,6 +904,7 @@ mod tests {
         assert!(InstallKind::Portable.is_self_updatable());
         assert!(InstallKind::AppImage(PathBuf::from("/x")).is_self_updatable());
         assert!(InstallKind::Msi.is_self_updatable());
+        assert!(InstallKind::Apk.is_self_updatable());
         for manager in every_manager() {
             let kind = InstallKind::Managed(manager);
             assert!(!kind.is_self_updatable(), "{manager:?}");

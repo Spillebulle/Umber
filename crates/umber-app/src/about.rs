@@ -196,9 +196,15 @@ fn dialog(root: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
 /// sentence that is correct with nothing holding it correct is one refactor
 /// from being a security claim Umber cannot support — and unlike the other two,
 /// what this paragraph must not lose is the *denial*.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 const UNSIGNED_NOTE: &str = "Umber does not sign its releases. A download is fetched over HTTPS \
      from GitHub and checked against the size GitHub reports, which is not the same as a \
      signature.";
+
+/// The same paragraph on Android, where the package *does* carry a key and it is
+/// Android that compares it. What it says is the whole of what Android checks:
+/// that the update comes from whoever this copy came from.
+const APK_NOTE: &str = "An update is fetched over HTTPS from GitHub. Android installs it only if      it was signed by whoever signed this copy.";
 
 /// The update half of the About dialog: a button, whatever the last check said,
 /// and the honest limit of what Umber can promise about a download.
@@ -294,10 +300,14 @@ fn update_section(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
 
     ui.add_space(10.0);
     ui.label(
-        egui::RichText::new(UNSIGNED_NOTE)
-            .size(9.5)
-            .color(p.text_dim.gamma_multiply(0.85))
-            .line_height(Some(12.5)),
+        egui::RichText::new(if cfg!(target_os = "android") {
+            APK_NOTE
+        } else {
+            UNSIGNED_NOTE
+        })
+        .size(9.5)
+        .color(p.text_dim.gamma_multiply(0.85))
+        .line_height(Some(12.5)),
     );
 
     if check {

@@ -72,7 +72,10 @@ pub fn show(root: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
     // Clocked once for the whole frame, so the countdown's figure and the
     // decision to act on it cannot come from two different instants.
     let now = Instant::now();
-    let actions = ed.updates.actions(&flow.release);
+    let actions = offerable(
+        ed.updates.actions(&flow.release),
+        cfg!(target_os = "android") && !ed.unsaved_documents().is_empty(),
+    );
     let mut act: Option<Act> = None;
 
     let modal = egui::Modal::new(egui::Id::new("update"))
@@ -145,6 +148,24 @@ pub fn show(root: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
     if act.is_none() && flow.due(now).is_some() {
         ed.updates.request_exit(exit_for(&flow));
     }
+}
+
+/// The same actions with the install taken off while it would cost somebody
+/// their work.
+///
+/// Android closes the application it is replacing without asking it anything,
+/// so on that platform there is no later moment to say this at. Everywhere else
+/// Umber closes itself.
+fn offerable(mut actions: update::flow::Actions, unsaved: bool) -> update::flow::Actions {
+    if unsaved && actions.update_now {
+        actions.update_now = false;
+        actions.obstacle = Some(
+            "Save your open documents first. Android closes Umber to put the new \
+             version in place."
+                .to_string(),
+        );
+    }
+    actions
 }
 
 /// What the completion screen's button, and its countdown, actually do.
@@ -360,7 +381,7 @@ fn done(
             format!("Umber {} is installed", flow.release.version),
             "Umber will restart in",
             "The new version is in place. It runs the next time you start Umber.",
-            "Restart now",
+            Some("Restart now"),
         ),
         // Windows owns the installation from the moment `msiexec` has the
         // package. This is the honest limit of what Umber can report, and it is
@@ -370,7 +391,16 @@ fn done(
             "Umber will close in",
             "The installer is open and waiting. It cannot replace Umber while \
              Umber is running, so close Umber when you are ready.",
-            "Close Umber now",
+            Some("Close Umber now"),
+        ),
+        // No countdown ever runs on this one, so nothing is waited for.
+        Applied::Package => (
+            format!("Umber {} is ready to install", flow.release.version),
+            "",
+            "Android is asking whether to install it, and opens the new version \
+             for you afterwards. If it says Umber may not install apps, allow it \
+             in the settings it offers and come back.",
+            None,
         ),
     };
     title(ui, p, &heading);
@@ -385,7 +415,7 @@ fn done(
                     "{waiting} {seconds} second{}.{}",
                     if seconds == 1 { "" } else { "s" },
                     match outcome {
-                        Applied::Restart => "",
+                        Applied::Restart | Applied::Package => "",
                         Applied::Installer =>
                             " Windows shows its own progress from there, and offers \
                              to start the new version when it has finished.",
@@ -414,14 +444,14 @@ fn done(
     ui.add_space(16.0);
     actions_row(ui, |ui| {
         if countdown.running() {
-            if tabs::button(ui, p, button, true) {
+            if button.is_some_and(|button| tabs::button(ui, p, button, true)) {
                 *act = Some(Act::Finish);
             }
             if tabs::button(ui, p, "Cancel", false) {
                 *act = Some(Act::KeepRunning);
             }
         } else {
-            if tabs::button(ui, p, button, false) {
+            if button.is_some_and(|button| tabs::button(ui, p, button, false)) {
                 *act = Some(Act::Finish);
             }
             if tabs::button(ui, p, "Close", true) {
@@ -532,11 +562,14 @@ fn title(ui: &mut egui::Ui, p: &Palette, line: &str) {
 fn unsigned_footnote(ui: &mut egui::Ui, p: &Palette) {
     ui.add(
         egui::Label::new(
-            egui::RichText::new(
+            egui::RichText::new(if cfg!(target_os = "android") {
+                "The download is fetched over HTTPS from GitHub. Android installs \
+                 it only if it was signed by whoever signed this copy."
+            } else {
                 "Umber does not sign its releases. The download is fetched over \
                  HTTPS from an address GitHub's API gave, and checked against \
-                 the size GitHub reports. That is not the same as a signature.",
-            )
+                 the size GitHub reports. That is not the same as a signature."
+            })
             .size(9.5)
             .color(p.text_dim.gamma_multiply(0.85))
             .line_height(Some(12.5)),
@@ -591,7 +624,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create the preview directory");
         let now = Instant::now();
 
-        let screens: [(&str, Phase); 8] = [
+        let screens: [(&str, Phase); 9] = [
             ("1-offer", Phase::Offer),
             (
                 "2-downloading",
@@ -620,6 +653,13 @@ mod tests {
                 "7-done-installer",
                 Phase::Done {
                     outcome: Applied::Installer,
+                    countdown: Countdown::stopped(),
+                },
+            ),
+            (
+                "9-done-android",
+                Phase::Done {
+                    outcome: Applied::Package,
                     countdown: Countdown::stopped(),
                 },
             ),
@@ -663,6 +703,20 @@ mod tests {
         // frame of the countdown is not skipped.
         assert!(next_tick(2.0) <= Duration::from_millis(60));
         assert!(next_tick(0.0) <= Duration::from_millis(60));
+    }
+
+    #[test]
+    fn an_update_android_would_close_umber_for_waits_for_a_save() {
+        let offered = update::flow::Actions {
+            update_now: true,
+            open_page: false,
+            obstacle: None,
+            no_build: false,
+        };
+        assert_eq!(offerable(offered.clone(), false), offered);
+        let held = offerable(offered, true);
+        assert!(!held.update_now);
+        assert!(held.obstacle.is_some(), "a missing button has to say why");
     }
 
     #[test]

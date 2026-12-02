@@ -2988,7 +2988,7 @@ fn update_rehearsal(ui: &mut egui::Ui, ed: &mut Editor) {
 
     ui.separator();
     ui.menu_button("Update dialog (debug)…", |ui| {
-        let screens: [(&str, Phase); 7] = [
+        let screens: [(&str, Phase); 8] = [
             ("The offer", Phase::Offer),
             (
                 "Downloading",
@@ -3010,6 +3010,13 @@ fn update_rehearsal(ui: &mut egui::Ui, ed: &mut Editor) {
                 "Done, installer",
                 Phase::Done {
                     outcome: Applied::Installer,
+                    countdown: Countdown::stopped(),
+                },
+            ),
+            (
+                "Done, Android",
+                Phase::Done {
+                    outcome: Applied::Package,
                     countdown: Countdown::stopped(),
                 },
             ),
