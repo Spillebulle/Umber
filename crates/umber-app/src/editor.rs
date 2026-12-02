@@ -1541,6 +1541,7 @@ impl Default for Editor {
             camera: Camera {
                 center: doc.size_vec2() * 0.5,
                 zoom: 1.0,
+                turn: umber_core::Turn::NONE,
             },
             brush: Brush::default(),
             color: Color::from_srgb_u8(20, 20, 24, 255),

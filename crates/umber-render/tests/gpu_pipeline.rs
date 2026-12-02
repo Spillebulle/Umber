@@ -336,6 +336,7 @@ impl Harness {
         let camera = Camera {
             center: Vec2::splat(DOC as f32 * 0.5),
             zoom: 1.0,
+            turn: umber_core::Turn::NONE,
         };
 
         let mut enc = self.encoder();
@@ -8787,6 +8788,39 @@ fn tiled_frame(
     center: Vec2,
     minify: bool,
 ) -> Vec<u8> {
+    composite_frame(
+        gpu,
+        canvas,
+        &CompositeParams {
+            camera: &Camera {
+                center,
+                zoom,
+                turn: umber_core::Turn::NONE,
+            },
+            pivot: Vec2::splat(32.0),
+            layers,
+            backdrop: [0.0, 0.0, 0.0],
+            // Export, so what comes back is the stack alone: the checkerboard
+            // the screen path lays under it would make "is anything here"
+            // answerable only by knowing which square this pixel fell in.
+            export: true,
+            active_index: u32::MAX,
+            // The caller's. `tiled_composite` passes false, so every tile-unpack
+            // test below goes on measuring the unpack alone — one of them
+            // composites at zoom 1/12, where the filter would average away the
+            // very straddle it is asking about.
+            minify,
+            stroke: StrokeStyle {
+                opacity: 0.0,
+                ..StrokeStyle::default()
+            },
+        },
+    )
+}
+
+/// Composite with `params` into a 64-square offscreen target and hand back the
+/// whole frame, RGBA8 row-major.
+fn composite_frame(gpu: &Gpu, canvas: &CanvasRenderer, params: &CompositeParams<'_>) -> Vec<u8> {
     const VIEW: u32 = 64;
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("tiled-target"),
@@ -8806,31 +8840,7 @@ fn tiled_frame(
     let mut enc = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    canvas.composite(
-        &gpu.queue,
-        &mut enc,
-        &view,
-        &CompositeParams {
-            camera: &Camera { center, zoom },
-            pivot: Vec2::splat(VIEW as f32 * 0.5),
-            layers,
-            backdrop: [0.0, 0.0, 0.0],
-            // Export, so what comes back is the stack alone: the checkerboard
-            // the screen path lays under it would make "is anything here"
-            // answerable only by knowing which square this pixel fell in.
-            export: true,
-            active_index: u32::MAX,
-            // The caller's. `tiled_composite` passes false, so every tile-unpack
-            // test below goes on measuring the unpack alone — one of them
-            // composites at zoom 1/12, where the filter would average away the
-            // very straddle it is asking about.
-            minify,
-            stroke: StrokeStyle {
-                opacity: 0.0,
-                ..StrokeStyle::default()
-            },
-        },
-    );
+    canvas.composite(&gpu.queue, &mut enc, &view, params);
     let row = VIEW * 4;
     let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("tiled-readback"),
@@ -8980,6 +8990,296 @@ fn a_pattern_finer_than_a_screen_pixel_comes_back_as_its_average() {
             "one line in four is a quarter of 255, give or take the kernel's own \
              width: {mean} at a shift of {shift}, {smooth:?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The turned view
+// ---------------------------------------------------------------------------
+
+/// The camera the tests below look at the 700 × 500 canvas through, with the
+/// 64-square view's own middle for a pivot.
+fn turned_camera(center: Vec2, zoom: f32, degrees: f32) -> Camera {
+    Camera {
+        center,
+        zoom,
+        turn: umber_core::Turn::from_degrees(degrees),
+    }
+}
+
+/// The 64-square view of `layers` through `camera`.
+fn turned_frame(
+    gpu: &Gpu,
+    canvas: &CanvasRenderer,
+    layers: &[LayerDraw],
+    camera: &Camera,
+    stroke: StrokeStyle,
+) -> Vec<u8> {
+    composite_frame(
+        gpu,
+        canvas,
+        &CompositeParams {
+            camera,
+            pivot: Vec2::splat(32.0),
+            layers,
+            backdrop: [0.0, 0.0, 0.0],
+            export: true,
+            active_index: 0,
+            minify: true,
+            stroke,
+        },
+    )
+}
+
+/// Fill a slot from a function of the document pixel.
+fn paint_tiled_slot(gpu: &Gpu, canvas: &mut CanvasRenderer, f: impl Fn(u32, u32) -> [u8; 4]) {
+    let mut bytes = Vec::with_capacity((TILED_W * TILED_H * 4) as usize);
+    for y in 0..TILED_H {
+        for x in 0..TILED_W {
+            bytes.extend_from_slice(&f(x, y));
+        }
+    }
+    let whole = PixelRect {
+        x: 0,
+        y: 0,
+        width: TILED_W,
+        height: TILED_H,
+    };
+    canvas.write_layer_rect(&gpu.device, &gpu.queue, 0, whole, &bytes);
+}
+
+const NO_STROKE: StrokeStyle = StrokeStyle {
+    color: Color::WHITE,
+    opacity: 0.0,
+    mode: BrushMode::Paint,
+    blend: BlendMode::Normal,
+    per_dab_color: false,
+    on_mask: false,
+};
+
+/// Under a turned view every screen pixel shows the document pixel the camera
+/// says is under it, which is the one the input path paints at.
+///
+/// The canvas is a patchwork no two blocks of which are alike, so a turn the
+/// wrong way, about the wrong point or of the wrong axis lands on another
+/// colour. It is not square and neither is the part of it looked at, and two of
+/// the views hang off an edge, where what is past it has to be nothing.
+#[test]
+fn a_turned_view_shows_each_pixel_where_the_camera_says_it_is() {
+    let h = harness_or_skip!();
+    let gpu = h.gpu;
+    let mut canvas = tiled_canvas(gpu, 1);
+    const BLOCK: u32 = 24;
+    let colour = |x: u32, y: u32| {
+        let (i, j) = (x / BLOCK, y / BLOCK);
+        [
+            (i * 8) as u8,
+            (j * 11) as u8,
+            ((i + j) % 2 * 200) as u8,
+            255,
+        ]
+    };
+    paint_tiled_slot(gpu, &mut canvas, colour);
+    let draws = [layer(0, 1.0, BlendMode::Normal)];
+
+    let pivot = Vec2::splat(32.0);
+    let (mut seen, mut off) = (0, 0);
+    for degrees in [0.0, 17.0, 45.0, 90.0, -120.0, 180.0] {
+        for (center, zoom) in [
+            (Vec2::new(261.3, 140.7), 1.0),
+            (Vec2::new(261.3, 140.7), 0.5),
+            (Vec2::new(261.3, 140.7), 2.7),
+            (Vec2::new(690.0, 250.0), 0.5),
+            (Vec2::new(350.0, 12.0), 1.0),
+        ] {
+            let camera = turned_camera(center, zoom, degrees);
+            let frame = turned_frame(gpu, &canvas, &draws, &camera, NO_STROKE);
+            for y in 0..64u32 {
+                for x in 0..64u32 {
+                    let at = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    let doc = camera.screen_to_doc(at, pivot);
+                    let i = ((y * 64 + x) * 4) as usize;
+                    let got = [frame[i], frame[i + 1], frame[i + 2], frame[i + 3]];
+                    let size = Vec2::new(TILED_W as f32, TILED_H as f32);
+                    if doc.cmplt(Vec2::splat(-0.5)).any() || doc.cmpgt(size + 0.5).any() {
+                        assert_eq!(got[3], 0, "{degrees}° showed paint at {doc:?}");
+                        off += 1;
+                        continue;
+                    }
+                    // Astride the page's own edge, where either answer is right.
+                    if doc.cmplt(Vec2::ZERO).any() || doc.cmpgt(size).any() {
+                        continue;
+                    }
+                    // Clear of the seams by more than a footprint reaches.
+                    let into = doc % BLOCK as f32;
+                    let reach = 0.75 + 0.75 / zoom;
+                    if into.min_element() < reach || into.max_element() > BLOCK as f32 - reach {
+                        continue;
+                    }
+                    let want = colour(doc.x as u32, doc.y as u32);
+                    assert!(
+                        (0..4).all(|c| got[c].abs_diff(want[c]) <= 1),
+                        "{degrees}° at zoom {zoom}: screen {at:?} is document {doc:?} \
+                         and shows {got:?}, not {want:?}"
+                    );
+                    seen += 1;
+                }
+            }
+        }
+    }
+    assert!(seen > 40_000 && off > 5_000, "{seen} and {off}");
+}
+
+/// A page turned on its side is the upright picture turned on its side, zoomed
+/// out as well as in: the filter's footprint goes round with the page.
+#[test]
+fn a_quarter_turn_is_the_upright_picture_on_its_side() {
+    let h = harness_or_skip!();
+    let gpu = h.gpu;
+    let mut canvas = tiled_canvas(gpu, 1);
+    // Fine detail, and different along the two axes.
+    paint_tiled_slot(gpu, &mut canvas, |x, y| {
+        let on = x % 5 == 0 || y % 7 < 2 || (x * 31 + y * 17) % 97 < 9;
+        [
+            if on { 230 } else { 20 },
+            (x % 251) as u8,
+            (y % 241) as u8,
+            255,
+        ]
+    });
+    let draws = [layer(0, 1.0, BlendMode::Normal)];
+    for zoom in [0.21, 0.4, 0.8, 1.0, 3.3] {
+        let center = Vec2::new(301.4, 244.2);
+        let shot = |degrees| {
+            let camera = turned_camera(center, zoom, degrees);
+            turned_frame(gpu, &canvas, &draws, &camera, NO_STROKE)
+        };
+        let upright = shot(0.0);
+        assert_eq!(upright, shot(360.0), "a whole turn is none at all");
+        for (degrees, from) in [
+            (
+                90.0,
+                (|x, y| (y, 63 - x)) as fn(usize, usize) -> (usize, usize),
+            ),
+            (180.0, |x, y| (63 - x, 63 - y)),
+            (-90.0, |x, y| (63 - y, x)),
+        ] {
+            let turned = shot(degrees);
+            let mut worst = 0;
+            for y in 0..64 {
+                for x in 0..64 {
+                    let (u, v) = from(x, y);
+                    for c in 0..4 {
+                        let a = turned[(y * 64 + x) * 4 + c];
+                        let b = upright[(v * 64 + u) * 4 + c];
+                        worst = worst.max(a.abs_diff(b));
+                    }
+                }
+            }
+            // The taps are summed in another order, so the last bit may differ.
+            assert!(worst <= 2, "{degrees}° at zoom {zoom} is {worst} out");
+        }
+    }
+}
+
+/// The footprint is the screen pixel's own square and not the box round it.
+///
+/// Stripes along the diagonal, exactly one period of them to a screen pixel at
+/// 45 degrees. Averaged over the turned square they come to one grey wherever
+/// the camera stands; over a square lying along the document's axes they do
+/// not, and the picture shimmers as the page is moved.
+#[test]
+fn zoomed_out_a_turned_pixel_averages_what_it_covers() {
+    let h = harness_or_skip!();
+    let gpu = h.gpu;
+    let mut canvas = tiled_canvas(gpu, 1);
+    paint_tiled_slot(gpu, &mut canvas, |x, y| {
+        if (x + y) % 6 < 3 { [255; 4] } else { [0; 4] }
+    });
+    let draws = [layer(0, 1.0, BlendMode::Normal)];
+    let zoom = 2f32.sqrt() / 6.0;
+    let swing = |degrees: f32| {
+        let means: Vec<u32> = (0..6)
+            .map(|shift| {
+                let center = Vec2::new(340.0 + shift as f32, 250.0);
+                let camera = turned_camera(center, zoom, degrees);
+                let frame = turned_frame(gpu, &canvas, &draws, &camera, NO_STROKE);
+                // One pixel, not a mean over several: along the stripes every
+                // pixel has one phase and across them a whole period is a step.
+                u32::from(frame[(32 * 64 + 32) * 4 + 3])
+            })
+            .collect();
+        println!("{degrees}: {means:?}");
+        means.iter().max().unwrap() - means.iter().min().unwrap()
+    };
+    assert!(swing(45.0) <= 24);
+}
+
+/// The wet stroke and the committed one are the same picture under a turn, in
+/// and out. The two are sampled by different functions, which is how they could
+/// come apart; see `scratch_box`.
+#[test]
+fn a_stroke_under_a_turned_view_previews_as_it_commits() {
+    let h = harness_or_skip!();
+    let gpu = h.gpu;
+    for (degrees, zoom) in [(0.0, 0.3), (33.0, 0.3), (33.0, 1.0), (-100.0, 2.5)] {
+        let mut canvas = tiled_canvas(gpu, 1);
+        let draws = [layer(0, 1.0, BlendMode::Normal)];
+        let camera = turned_camera(Vec2::new(256.0, 250.0), zoom, degrees);
+        let style = StrokeStyle {
+            opacity: 1.0,
+            ..NO_STROKE
+        };
+        let mut enc = h.encoder();
+        canvas.begin_frame();
+        // Lopsided, so a stroke sampled the other way round is elsewhere.
+        let dabs = [
+            dab(250.0, 240.0, 9.0, 1.0),
+            dab(268.0, 246.0, 5.0, 1.0),
+            dab(262.0, 262.0, 2.0, 1.0),
+        ];
+        canvas.draw_dabs(
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            &dabs,
+            DabStyle::default(),
+        );
+        gpu.queue.submit(Some(enc.finish()));
+        let wet = turned_frame(gpu, &canvas, &draws, &camera, style);
+
+        let damage = PixelRect {
+            x: 200,
+            y: 200,
+            width: 100,
+            height: 100,
+        };
+        let mut enc = h.encoder();
+        canvas.commit_stroke(
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            0,
+            damage,
+            &[damage],
+            style,
+        );
+        gpu.queue.submit(Some(enc.finish()));
+        let mut enc = h.encoder();
+        canvas.clear_stroke(&gpu.device, &mut enc);
+        gpu.queue.submit(Some(enc.finish()));
+        let dry = turned_frame(gpu, &canvas, &draws, &camera, NO_STROKE);
+
+        let painted = wet.chunks(4).filter(|p| p[3] > 200).count();
+        assert!(painted > 8, "{degrees}° at {zoom}: {painted} painted");
+        let worst = wet
+            .iter()
+            .skip(3)
+            .step_by(4)
+            .zip(dry.iter().skip(3).step_by(4))
+            .map(|(a, b)| a.abs_diff(*b))
+            .max();
+        assert!(worst <= Some(2), "{degrees}° at {zoom}: {worst:?} out");
     }
 }
 

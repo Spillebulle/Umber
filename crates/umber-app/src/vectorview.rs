@@ -630,6 +630,7 @@ mod tests {
         Camera {
             center: Vec2::new(200.0, 150.0),
             zoom: 1.0,
+            turn: umber_core::Turn::NONE,
         }
     }
 
@@ -809,6 +810,7 @@ mod tests {
         let cam = Camera {
             center: Vec2::new(200.0, 150.0),
             zoom: Camera::MAX_ZOOM,
+            turn: umber_core::Turn::NONE,
         };
         let mut view = VectorView::default();
         assert_eq!(count(&mut view, &s, &cam), 0, "a path far away was drawn");
@@ -839,6 +841,7 @@ mod tests {
         Camera {
             center: Vec2::ZERO,
             zoom: 10.0,
+            turn: umber_core::Turn::NONE,
         }
     }
 
@@ -1016,6 +1019,7 @@ mod tests {
         let cam = Camera {
             center: Vec2::new(200.0, 150.0),
             zoom: Camera::MAX_ZOOM,
+            turn: umber_core::Turn::NONE,
         };
         let mut view = VectorView::default();
         let drawn = view.lines(doc(), &s, &cam, VIEW, 1.0);
@@ -1057,6 +1061,7 @@ mod tests {
         let cam = Camera {
             center: Vec2::new(200.0, 150.0),
             zoom: Camera::MAX_ZOOM,
+            turn: umber_core::Turn::NONE,
         };
         let mut view = VectorView::default();
         let drawn = view.lines(doc(), &s, &cam, VIEW, 1.0);

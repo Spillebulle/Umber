@@ -2304,7 +2304,9 @@ struct ViewUniforms {
     scale: [f32; 2],
     offset: [f32; 2],
     doc_size: [f32; 2],
-    pivot: [f32; 2],
+    /// The off-diagonal of the screen-to-document map, zero while the view is
+    /// upright. Took the place of a `pivot` the shader never read.
+    skew: [f32; 2],
     stroke_color: [f32; 4],
     backdrop: [f32; 4],
     /// Premultiplied linear; see the WGSL struct. `vec4` is 16-aligned on both
@@ -2323,13 +2325,14 @@ struct ViewUniforms {
     /// place of the padding word that was here, so the block is the size it
     /// always was — see the WGSL struct.
     stroke_blend: u32,
-    /// The minification footprint, `max(scale - 1, 0)` per axis, in document
-    /// texels. Zero is the exact identity. See [`CompositeParams::minify`].
+    /// The minification footprint: which way a step across the screen goes in
+    /// the document, as long as `minify_by`. See [`CompositeParams::minify`].
     minify: [f32; 2],
+    /// `max(scale - 1, 0)`, in document texels. Zero is the exact identity.
+    minify_by: f32,
     /// Scalar padding, not folded into a vec: see the uniform-layout note in
-    /// CLAUDE.md, and the WGSL struct for why the pair sits here.
+    /// CLAUDE.md, and the WGSL struct for why it sits here.
     _pad0: f32,
-    _pad1: f32,
     /// (opacity, blend, slot, visible) per draw.
     layers: [[f32; 4]; MAX_DRAWS],
     /// (mask slot, has mask, clipped, unused) per draw. See the WGSL struct for
@@ -6139,10 +6142,28 @@ impl CanvasRenderer {
         background: [f32; 4],
     ) {
         let scale = 1.0 / params.camera.zoom;
-        // Solving `doc = screen * scale + offset` for the pivot mapping to the
-        // camera centre. Must stay in step with `Camera::screen_to_doc`, which
-        // the input path uses — if they disagree, strokes land off the cursor.
-        let offset = params.camera.center - params.pivot * scale;
+        // Where one screen pixel across and one down go in the document. The
+        // view is only ever turned and scaled, so the first says everything and
+        // the second is written out to be read.
+        let turn = params.camera.turn;
+        let across = turn.unrotate(Vec2::new(scale, 0.0));
+        let down = turn.unrotate(Vec2::new(0.0, scale));
+        // Solving `doc = screen.x * across + screen.y * down + offset` for the
+        // pivot mapping to the camera centre. Must stay in step with
+        // `Camera::screen_to_doc`, which the input path uses — if they disagree,
+        // strokes land off the cursor.
+        let offset = params.camera.center - turn.unrotate(params.pivot * scale);
+        // What one screen pixel reaches *past* the single texel a bilinear tap
+        // already spans. Zero at zoom 1 and above, so the filter engages
+        // continuously as the camera pulls back rather than switching on at a
+        // threshold — there is no level to pop across, which is one of the three
+        // defects `docs/perf/composite-throughput.md` §11.5 retired the mip
+        // proxy over.
+        let minify_by = match params.minify {
+            true => (scale - 1.0).max(0.0),
+            false => 0.0,
+        };
+        let minify = turn.unrotate(Vec2::new(minify_by, 0.0));
 
         // Against [`MAX_DRAWS`], not [`MAX_LAYERS`]: `params.layers` is the
         // *draw* list the app flattened folders out of, which a layer's effects
@@ -6177,23 +6198,14 @@ impl CanvasRenderer {
             &self.view_uniforms,
             0,
             bytemuck::bytes_of(&ViewUniforms {
-                scale: [scale, scale],
-                // What one screen pixel reaches *past* the single texel a
-                // bilinear tap already spans. Zero at zoom 1 and above, so the
-                // filter engages continuously as the camera pulls back rather
-                // than switching on at a threshold — there is no level to pop
-                // across, which is one of the three defects
-                // `docs/perf/composite-throughput.md` §11.5 retired the mip
-                // proxy over.
-                minify: match params.minify {
-                    true => [(scale - 1.0).max(0.0), (scale - 1.0).max(0.0)],
-                    false => [0.0, 0.0],
-                },
+                scale: [across.x, down.y],
+                // Each is multiplied by the *other* screen axis.
+                skew: [down.x, across.y],
+                minify: [minify.x, minify.y],
+                minify_by,
                 _pad0: 0.0,
-                _pad1: 0.0,
                 offset: [offset.x, offset.y],
                 doc_size: [self.doc_size.x as f32, self.doc_size.y as f32],
-                pivot: [params.pivot.x, params.pivot.y],
                 stroke_color: [
                     color.r,
                     color.g,
@@ -7973,6 +7985,7 @@ impl CanvasRenderer {
         let camera = Camera {
             center: Vec2::new(self.doc_size.x as f32 * 0.5, self.doc_size.y as f32 * 0.5),
             zoom: 1.0,
+            turn: umber_core::Turn::NONE,
         };
         self.composite_over(
             queue,
@@ -8194,6 +8207,7 @@ impl CanvasRenderer {
         let camera = Camera {
             center: doc_point.floor() + Vec2::splat(0.5),
             zoom: 1.0,
+            turn: umber_core::Turn::NONE,
         };
         let pivot = Vec2::splat((size / 2) as f32 + 0.5);
 
@@ -8305,6 +8319,7 @@ impl CanvasRenderer {
         let camera = Camera {
             center: doc_point,
             zoom: PROBE_SIZE as f32 / (radius * 2.0).max(0.5),
+            turn: umber_core::Turn::NONE,
         };
         self.composite(
             queue,
@@ -12969,8 +12984,8 @@ mod tests {
         // that `#[repr(C)]` does not — leaving the buffer short by however
         // much, and every draw after the gap reading the wrong entry.
         //
-        // 128 since the minification footprint joined it: two floats and two
-        // padding words, which is a whole 16-byte row rather than the four
+        // 128 since the minification footprint joined it: three floats and a
+        // padding word, which is a whole 16-byte row rather than the four
         // bytes the pair needs. That is the alignment above being paid rather
         // than dodged — put the pair in without the padding and `head` is 120,
         // this assertion is what says so, and WGSL would quietly align the

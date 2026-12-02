@@ -86,6 +86,7 @@ impl DocumentState {
             camera: Camera {
                 center: doc.size_vec2() * 0.5,
                 zoom: 1.0,
+                turn: umber_core::Turn::NONE,
             },
             doc,
             layers: LayerStack::new(),

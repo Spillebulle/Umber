@@ -217,11 +217,11 @@ fn tile_bilinear(
 // multisampling has no edges to work on and would cost four times the pass to
 // change nothing at all.
 //
-// `spread` is the extra width to cover **beyond the one texel a bilinear tap
+// `spread.z` is the extra width to cover **beyond the one texel a bilinear tap
 // already spans**, in document texels, which is what makes this continuous at
-// the boundary where it engages: `spread` is `max(scale - 1, 0)`, so at zoom 1
-// it is zero, the tap count is one, and this **is** `tile_bilinear` — the same
-// call, not an approximation of it. There is no threshold to pop across and no
+// the boundary where it engages: it is `max(scale - 1, 0)`, so at zoom 1 it is
+// zero, the tap count is one, and this **is** `tile_bilinear` — the same call,
+// not an approximation of it. There is no threshold to pop across and no
 // band that is filtered differently from its neighbour, which are two of the
 // three defects `docs/perf/composite-throughput.md` §11.5 retired the mip proxy
 // over. The third, a seam at a level boundary, cannot arise either: nothing here
@@ -229,11 +229,16 @@ fn tile_bilinear(
 //
 // # What it is not
 //
-// It is a **box** filter over an axis-aligned footprint, which is exact only
-// because the camera does not rotate — `Camera` carries zoom and centre and no
-// angle, so a screen pixel's preimage really is an axis-aligned rectangle. A
-// rotating canvas would need the footprint's two axes, and this signature would
-// have to grow them rather than being reinterpreted.
+// It is a **box** filter over the square of document one screen pixel covers,
+// and that square is turned when the view is. So `spread.xy` is the direction a
+// step *across the screen* takes in the document, as long as `spread.z`, and
+// the step down the screen is that turned a quarter — the camera only turns and
+// scales, so there is no third number to pass. Upright the pair is `(z, 0)` and
+// `(0, z)`, and what each tap adds to the other axis is nothing.
+//
+// Taking the footprint as the axis-aligned box *round* the turned square is the
+// shorter spelling and is up to twice the area at 45 degrees: the same artwork
+// would blur and sharpen as the page went round.
 //
 // The taps are stratified across the footprint and each is itself bilinear, so
 // the kernel is a box convolved with a tent rather than a true box. That is
@@ -244,27 +249,25 @@ fn tile_box(
     table: texture_2d_array<u32>,
     slot: i32,
     doc: vec2<f32>,
-    spread: vec2<f32>,
+    spread: vec3<f32>,
     doc_size: vec2<i32>,
     empty: vec4<f32>,
 ) -> vec4<f32> {
-    let n = clamp(
-        vec2<i32>(ceil(spread)) + vec2<i32>(1),
-        vec2<i32>(1),
-        vec2<i32>(TILE_MINIFY_TAPS),
-    );
+    let n = clamp(i32(ceil(spread.z)) + 1, 1, TILE_MINIFY_TAPS);
     // The exact identity at zoom 1 and above, and it has to be this rather than
     // a loop that happens to run once: the loop below offsets by
     // `spread * (0.5/1 - 0.5)`, which is zero in exact arithmetic and is a
     // multiply and a subtract in floating point. Every internal consumer of this
     // pass — the export, both picks, the autosave preview — composites at zoom 1
     // and must come back byte for byte what it did before this existed.
-    if (n.x == 1 && n.y == 1) {
+    if (n == 1) {
         return tile_bilinear(atlas, table, slot, doc, doc_size, empty);
     }
+    let across = spread.xy;
+    let down = vec2<f32>(-spread.y, spread.x);
     var sum = vec4<f32>(0.0);
-    for (var j = 0; j < n.y; j = j + 1) {
-        for (var i = 0; i < n.x; i = i + 1) {
+    for (var j = 0; j < n; j = j + 1) {
+        for (var i = 0; i < n; i = i + 1) {
             // End to end, not at stratum centres. Centres leave the outermost
             // taps `spread/(2n)` short of the footprint's own edge, so the
             // kernel is narrower than the pixel it stands for and the picture
@@ -279,12 +282,11 @@ fn tile_box(
             // tiles exactly: at `spread = 3` the four taps sit one texel apart
             // and cover four texels with uniform weight. That is why the same
             // test reads a mean of exactly 64, which is 255/4.
-            let at = vec2<f32>(f32(i), f32(j)) / vec2<f32>(n - vec2<i32>(1))
-                - vec2<f32>(0.5);
+            let at = vec2<f32>(f32(i), f32(j)) / f32(n - 1) - vec2<f32>(0.5);
             sum = sum + tile_bilinear(
-                atlas, table, slot, doc + spread * at, doc_size, empty
+                atlas, table, slot, doc + across * at.x + down * at.y, doc_size, empty
             );
         }
     }
-    return sum / f32(n.x * n.y);
+    return sum / f32(n * n);
 }

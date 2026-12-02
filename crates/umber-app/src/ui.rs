@@ -8129,6 +8129,7 @@ mod tests {
         ed.camera = umber_core::Camera {
             zoom: ppp,
             center: glam::Vec2::new(doc.x as f32 * 0.5 + 0.37, doc.y as f32 * 0.5 + 0.21),
+            turn: umber_core::Turn::NONE,
         };
         ed.selection = Some(std::sync::Arc::new(
             umber_core::selection::Selection::from_rings(rings, doc).expect("a selection"),
@@ -8408,6 +8409,7 @@ mod tests {
         ed.camera = umber_core::Camera {
             zoom: 0.2,
             center: glam::Vec2::new(500.37, 500.21),
+            turn: umber_core::Turn::NONE,
         };
         ed
     }
