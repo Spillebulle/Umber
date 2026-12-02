@@ -3872,6 +3872,75 @@ and the UI will be wrong again.
 `Camera` converts between them. `zoom_at` keeps the document point under the
 cursor pinned — without that correction the canvas slides away as you zoom.
 
+- **The view can be turned, and the turn is the camera's alone.** `Camera::turn`
+  is a `Turn` (clockwise positive, quarter turns exact). It is per tab, in no
+  file, and a fit resets it. Nothing in the document turns: a fixed `dab_angle`,
+  a rectangle selection and a flip all belong to the document.
+- **Two opposite corners are never a visible rectangle.** Use `Camera::visible`,
+  or map all four corners. Anything keyed on the camera must key on the turn
+  too: `vectorview::Key`, `PaintKey`, the path nodes' key and the loupe's
+  `picked_at`.
+- **The composite takes the map as `scale`, `offset` and `skew`, added in that
+  order**, so upright the sum is the one it always was. `tile_box` and
+  `scratch_box` share one turned footprint and must agree tap for tap. The step
+  down the screen is taken once per row: inside the inner loop it cost 3 to 5%
+  on an upright view.
+- **Export, both picks, the probe and the autosave preview composite with
+  `Turn::NONE`.** Known limit: the page's border on a turned view is a hard edge.
+
+### Drawing the window
+
+- **Each composite writes its own block of uniforms**, through
+  `CanvasRenderer::write_view`. `Queue::write_buffer` is carried out before the
+  submission it goes with, so one buffer shared by every composite in an encoder
+  holds the last one's values for all of them, and the window is last. Until
+  0.1.15 that gave the smudge probe and the autosave's `mergedimage.png` the
+  window's camera. `a_composite_beside_the_windows_keeps_its_own_view` is the
+  guard, and it has to put them in one encoder: every other test submits apart.
+- **The window is one render pass**, `prepare_screen` then `draw_screen` then
+  egui. A tile-based chip has to store and reload the whole window between two.
+  It is cleared to the surround, so the composite is scissored to the page
+  inside the canvas region.
+- **The scratch is read only while `scratch_wet`**, and a draw whose slot stores
+  nothing says so in `extra.w` and is not tapped. It is still a draw: a clipped
+  run may answer to it and a stroke may be going onto it.
+
+### Measuring a device
+
+`umber-app::perf` is the model (fixed ring, phases, the run's state machine; no
+drawing and no wgpu), `gpuclock.rs` times the chip and `perfpage.rs` paints
+Settings, Performance. `docs/perf/tablet-plan.md` is what it was built for.
+
+- **A run changes nothing, so there is nothing to restore.** `render` draws from
+  `perf::Plan` and only reads the editor. A configuration that needs another view
+  takes a copy through `View::camera`, which copies the camera and changes
+  fields, so a new camera field is carried across. Never set the editor's own
+  camera for a run.
+- **Every event passes `Perf::input` first.** A run draws a canvas that is not
+  where the artist left it, so a press may not reach one. The press or key that
+  ends a run is swallowed to its release, repeats included. `RedrawRequested` and
+  a release the run does not own always get through.
+- **The fps readout counts only back-to-back frames.** `straight_after` allows a
+  millisecond, or a tenth of the frame before. At four, a fast machine under a
+  125 Hz mouse read as 125 fps.
+- **`GpuClock` polls with `PollType::Poll`, never `Wait`.** A wait holds the fence
+  lock `Queue::submit` needs, so it would slow the loop it is timing. Callbacks
+  are put back in submission order, because a frame's cost is read from when the
+  one before it ended.
+- **The composite without wgpu's checks is unsafe and rests on an audit.**
+  `CanvasRenderer::unchecked_composite` is built only for a run and dropped after
+  it. The argument is beside it. `the_composites_indices_are_the_audited_ones`
+  pins every indexing line of the shader: when it fails, re-read the argument
+  before updating the list. `atlas_invariant` checks that every cell lies inside
+  its page, which the argument leans on.
+- **`Screen` is not read by an export, a pick or a probe.** Only the window can be
+  drawn flat or unchecked.
+- **`Autosave::writing` is true while the writer has a document**, which is
+  seconds after `capturing` goes false. It asks whether the job is still alive
+  rather than counting, so a writer that panics clears it too.
+- Tests draw Settings through `settings::dialog`; `settings::show` also writes
+  preferences.
+
 ### Dab shape
 
 A dab is an ellipse with an angle, and may be scattered off the stroke and have
@@ -4657,6 +4726,9 @@ design shows a whole row of them.
 - **Shortcuts live in `shortcuts.rs`, not in a `match`.** The settings dialog
   enumerates them, which a match arm cannot do. `resolve` compares ctrl/shift/alt
   exactly — that is what stops plain `Z` (zoom tool) also firing on `Ctrl+Z`.
+- **`shortcuts::dispatch_key` gives a digit its position back** where what the
+  key prints has no command, so 4 and 6 turn the view on AZERTY. A printed key
+  that has a command wins, so Ctrl and `-` still zooms out there.
 - **A shortcut *label* follows the user's keyboard; the stored form never may.**
   `keylayout` asks the platform what the layout prints and `key_name` falls back
   to `us_key_name` where it cannot say, so Zoom in reads "Ctrl++" on a Nordic
@@ -5763,6 +5835,17 @@ Three things follow, and all three were bugs:
     *is* a mouse move with nothing held. `last_cursor` is saved and put back
     across it: it is the previous point of a *gesture*, and a pen waved about in
     mid-air is not one.
+- **Turning the view is `umber_core::viewturn`, with no winit in it.** A twist
+  starts after `DEAD_ANGLE` (4 degrees) with the fingers `WELL_APART`, without a
+  jump, and holds near right angles. Every distance in it is in points. A drag's
+  whole *line* has to clear the middle, not only its ends, or one fast event
+  across it turns the page 180 degrees.
+- **Space with Shift is `Press::Rotate`, decided in `gesture.rs`.** The rotation
+  commands do nothing while `Editor::marking_the_page`, because a turn mid-stroke
+  draws a line across the picture.
+- **Android hands over what a pointer did since the last frame as one event, and
+  winit reads only its last sample.** `UmberActivity.onCreate` asks for each on
+  its own, or a slow frame makes a curve a few straight lines.
 - **Settings → Input & pen records which gesture a press resolved to**, beside
   the route and the motion, because "the pen arrived and became the wrong
   gesture" is invisible in the other two columns — which is exactly why the

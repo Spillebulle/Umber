@@ -9,12 +9,14 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.os.SystemClock;
 import android.provider.OpenableColumns;
 import android.util.Log;
+import android.view.InputDevice;
 import android.view.View;
 import android.widget.Toast;
 import java.io.File;
@@ -71,6 +73,12 @@ public final class UmberActivity extends NativeActivity {
         prune();
         super.onCreate(state);
         hideBars();
+        // Android otherwise saves up what the pen did since the last frame and
+        // hands it over as one event carrying the rest, and winit reads the one.
+        // A slow frame then turned a curve into a few straight lines.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            getWindow().getDecorView().requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER);
+        }
     }
 
     @Override

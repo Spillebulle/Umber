@@ -424,13 +424,15 @@ wrong.
 | `Alt` + move, nothing held | Resize the brush; right and up is bigger |
 | `[` / `]` | Decrease / increase brush size |
 | Middle drag, or `Space` + drag | Pan |
+| `Shift` + `Space` + drag | Turn the view |
+| `4` / `6` / `5` | Turn the view left / right / upright |
 | Wheel / `Shift` + wheel | Scroll up and down / side to side |
 | `Ctrl` + wheel | Zoom at cursor |
 | `Ctrl` + `+` / `-` / `0` / `1` | Zoom in / out / fit / 100% |
 | `Ctrl` + `Z`, `Ctrl` + `Shift` + `Z` | Undo / redo |
 | `Ctrl` + `Shift` + `H` / `V` | Flip the canvas left-to-right / top-to-bottom |
 | `Ctrl` + `S`, `Ctrl` + `Shift` + `S` | Save / save as… |
-| Two-finger drag (touch) | Pan and pinch-zoom |
+| Two-finger drag (touch) | Pan, pinch to zoom, twist to turn |
 
 Everything except the held modifiers is rebindable. On macOS `Ctrl` here is
 `Cmd`, and the dialog names it that way.
@@ -439,6 +441,9 @@ Everything except the held modifiers is rebindable. On macOS `Ctrl` here is
 through Windows Ink carrying 1024 levels. **Pens on macOS and Linux do not reach
 Umber through the window system yet.** There it falls back to a flat setting or
 a speed-derived approximation, and a mouse always paints at full pressure.
+
+**If Umber is slow**, Settings, Performance has a button that measures your
+device. Send us a screenshot of the table.
 
 ## What is not there yet
 
