@@ -916,9 +916,7 @@ pub fn details(machine: &Machine, report: &Report) -> String {
             rate(row.per_second),
             row.frames
         );
-        let gpu = row
-            .gpu
-            .map_or_else(|| "not reported".to_owned(), |gpu| pair(gpu));
+        let gpu = row.gpu.map_or_else(|| "not reported".to_owned(), pair);
         let _ = writeln!(
             out,
             "  CPU {}, GPU {gpu}, whole frame {}",
