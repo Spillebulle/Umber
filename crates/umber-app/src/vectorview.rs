@@ -68,6 +68,7 @@ struct Key {
     shown: u64,
     centre: [u32; 2],
     zoom: u32,
+    turn: u32,
     view: [u32; 4],
     ppp: u32,
 }
@@ -149,6 +150,7 @@ impl VectorView {
             shown: shown(stack),
             centre: [camera.center.x.to_bits(), camera.center.y.to_bits()],
             zoom: camera.zoom.to_bits(),
+            turn: camera.turn.degrees().to_bits(),
             view: [
                 view.min.x.to_bits(),
                 view.min.y.to_bits(),
@@ -275,16 +277,28 @@ pub fn screen_mapping(
     }
 }
 
-/// The canvas region `view` as a box of document pixels, `(low, high)`: the
-/// inverse of [`screen_mapping`] at two corners, which is enough because the
-/// camera neither rotates nor shears. For culling a point in the document
-/// before it is mapped at all.
-pub fn view_in_document(camera: &Camera, view: Rect, ppp: f32) -> (Vec2, Vec2) {
+/// What of the document the canvas region `view` shows, through
+/// [`screen_mapping`]'s own mapping: for asking whether a document point is on
+/// screen. While the view is upright that is asked without mapping it at all.
+pub fn view_in_document(camera: &Camera, view: Rect, ppp: f32) -> umber_core::Visible {
     let ppp = ppp.max(1e-3);
     let pivot = Vec2::new(view.center().x, view.center().y) * ppp;
-    let a = camera.screen_to_doc(Vec2::new(view.min.x, view.min.y) * ppp, pivot);
-    let b = camera.screen_to_doc(Vec2::new(view.max.x, view.max.y) * ppp, pivot);
-    (a.min(b), a.max(b))
+    camera.visible(
+        Vec2::new(view.min.x, view.min.y) * ppp,
+        Vec2::new(view.max.x, view.max.y) * ppp,
+        pivot,
+    )
+}
+
+/// The screen box round the document box `lo` to `hi`: round all four corners,
+/// because under a turn two opposite ones say nothing about the other two.
+pub fn box_on_screen(lo: Vec2, hi: Vec2, to_screen: impl Fn(Vec2) -> Pos2) -> Rect {
+    Rect::from_points(&corners(lo, hi).map(to_screen))
+}
+
+/// A document box's corners in order round it, clockwise from the top left.
+pub fn corners(lo: Vec2, hi: Vec2) -> [Vec2; 4] {
+    [lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]
 }
 
 /// What tracing one path did, for the caller to total.
@@ -323,7 +337,7 @@ fn trace_path(
     let Some((lo, hi)) = path.bounds() else {
         return traced;
     };
-    if !Rect::from_two_pos(to_screen(lo), to_screen(hi)).intersects(keep) {
+    if !box_on_screen(lo, hi, to_screen).intersects(keep) {
         return traced;
     }
     runs.begin(path.role);

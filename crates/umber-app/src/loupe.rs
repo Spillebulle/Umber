@@ -303,6 +303,13 @@ impl Patch {
 pub struct Loupe {
     /// The pointer, in window physical pixels — `Editor::cursor`'s unit.
     pub at: Vec2,
+    /// How far the block is drawn turned.
+    ///
+    /// The canvas is read in document pixels, so under a turned view an upright
+    /// grid would slide one way while the hand went another, and the canvas
+    /// behind it would disagree about which way is up. A block off the screen is
+    /// already the way round it is seen.
+    pub turn: umber_core::Turn,
     /// The colour a release would take, or `None` for nothing there.
     ///
     /// **It is the patch's middle texel wherever there is a patch**, and this

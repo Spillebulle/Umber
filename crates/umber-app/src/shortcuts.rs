@@ -77,6 +77,9 @@ pub enum Action {
     ActualSize,
     ZoomIn,
     ZoomOut,
+    RotateViewLeft,
+    RotateViewRight,
+    ResetRotation,
 }
 
 impl Action {
@@ -85,7 +88,7 @@ impl Action {
     /// Walking this rather than `defaults()` means an action with no binding
     /// still appears — shown as unbound — instead of silently vanishing from
     /// the list the moment someone forgets to bind it.
-    pub const ALL: [Action; 47] = [
+    pub const ALL: [Action; 50] = [
         Action::Save,
         Action::SaveAs,
         Action::Export,
@@ -138,6 +141,9 @@ impl Action {
         Action::ActualSize,
         Action::ZoomIn,
         Action::ZoomOut,
+        Action::RotateViewLeft,
+        Action::RotateViewRight,
+        Action::ResetRotation,
     ];
 
     /// Human-readable, British spelling, e.g. "Swap colours".
@@ -199,6 +205,9 @@ impl Action {
             Action::ActualSize => "Actual size",
             Action::ZoomIn => "Zoom in",
             Action::ZoomOut => "Zoom out",
+            Action::RotateViewLeft => "Rotate view left",
+            Action::RotateViewRight => "Rotate view right",
+            Action::ResetRotation => "Reset rotation",
         }
     }
 
@@ -251,7 +260,13 @@ impl Action {
             | Action::PickupDown
             | Action::PickupUp => "Brush",
             Action::SwapColours => "Colour",
-            Action::FitView | Action::ActualSize | Action::ZoomIn | Action::ZoomOut => "View",
+            Action::FitView
+            | Action::ActualSize
+            | Action::ZoomIn
+            | Action::ZoomOut
+            | Action::RotateViewLeft
+            | Action::RotateViewRight
+            | Action::ResetRotation => "View",
         }
     }
 
@@ -457,6 +472,16 @@ pub fn defaults() -> Vec<Binding> {
         // carries two.
         binding(Action::ZoomIn, KeyCode::Equal, true, true, false),
         binding(Action::ZoomOut, KeyCode::Minus, true, false, false),
+        // Krita's three, with the way back upright on the key between them.
+        binding(Action::RotateViewLeft, KeyCode::Digit4, false, false, false),
+        binding(
+            Action::RotateViewRight,
+            KeyCode::Digit6,
+            false,
+            false,
+            false,
+        ),
+        binding(Action::ResetRotation, KeyCode::Digit5, false, false, false),
     ]
 }
 
@@ -1853,6 +1878,9 @@ mod tests {
                 Action::ActualSize => 44,
                 Action::ZoomIn => 45,
                 Action::ZoomOut => 46,
+                Action::RotateViewLeft => 47,
+                Action::RotateViewRight => 48,
+                Action::ResetRotation => 49,
             };
             assert!(!seen[cell], "{action:?} is listed twice");
             seen[cell] = true;
@@ -1900,6 +1928,23 @@ mod tests {
         assert_eq!(Action::PathTool.id(), "PathTool");
         assert_eq!(Action::PathTool.label(), "Path tool");
         assert_eq!(Action::PathTool.category(), "Tools");
+    }
+
+    /// Krita's keys, each held by one command and by no other: a second binding
+    /// on one of them would make `resolve` answer whichever came first. The ids
+    /// are what a keymap file holds, so they are pinned as text.
+    #[test]
+    fn the_rotation_keys_are_kritas_and_are_free() {
+        for (key, action, id) in [
+            (KeyCode::Digit4, Action::RotateViewLeft, "RotateViewLeft"),
+            (KeyCode::Digit5, Action::ResetRotation, "ResetRotation"),
+            (KeyCode::Digit6, Action::RotateViewRight, "RotateViewRight"),
+        ] {
+            assert_eq!(hit(key, NONE), Some(action));
+            assert_eq!(action.id(), id);
+            let holders = defaults().iter().filter(|b| b.key == key).count();
+            assert_eq!(holders, 1, "{key:?} is bound {holders} times");
+        }
     }
 
     #[test]

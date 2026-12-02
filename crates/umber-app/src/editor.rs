@@ -14,8 +14,9 @@ use std::time::Instant;
 use umber_core::{
     BlendMode, Brush, BrushMode, BrushPreset, Camera, Clip, Color, Document, EditTarget, Handle,
     Harmony, History, Hsv, InputPoint, LayerStack, Selection, SelectionDraft, SelectionMode,
-    SelectionOp, StrokeBuilder, TipMask, Transform,
+    SelectionOp, StrokeBuilder, TipMask, Transform, Turn,
     input::{PressureModel, PressureSource},
+    viewturn::{Grip, Pinch},
 };
 use umber_render::{LayerDraw, LayerEffects, StrokeStyle};
 
@@ -43,6 +44,8 @@ pub enum Interaction {
     Selecting,
     Panning,
     Zooming,
+    /// The view is being turned about its middle, by a drag.
+    Rotating,
     /// A colour is being taken, and the pointer is still down.
     ///
     /// It exists so that the eyedropper is a *drag* rather than a click, which
@@ -73,15 +76,18 @@ impl Interaction {
     /// readback on every frame of a gesture that had cost nothing.
     ///
     /// An exhaustive `match` and not a `matches!`, which is CLAUDE.md's
-    /// standing rule: this answers `false` by *decision* for four
-    /// interactions, and a `matches!` would answer it by accident for a fifth
+    /// standing rule: this answers `false` by *decision* for six
+    /// interactions, and a `matches!` would answer it by accident for a seventh
     /// nobody had thought about.
     pub fn allows_aim(self) -> bool {
         match self {
             Self::Idle | Self::Picking => true,
-            Self::Drawing | Self::Selecting | Self::Panning | Self::Zooming | Self::Pathing => {
-                false
-            }
+            Self::Drawing
+            | Self::Selecting
+            | Self::Panning
+            | Self::Zooming
+            | Self::Rotating
+            | Self::Pathing => false,
         }
     }
 }
@@ -424,13 +430,17 @@ pub const PATH_NOT_KEPT_TITLE: &str = "The path being drawn was not kept";
 /// How close a press must be to a node or a line, in screen points.
 const PATH_HIT_POINTS: f32 = 8.0;
 
-/// Whether no more than `cap` of `nodes` lie inside `lo..=hi`, stopping as
-/// soon as the answer is known either way: past the cap, or with too few
-/// nodes left to reach it.
-fn nodes_in_view_within(nodes: &[umber_core::Node], lo: Vec2, hi: Vec2, cap: usize) -> bool {
+/// Whether no more than `cap` of `nodes` are `in_view`, stopping as soon as the
+/// answer is known either way: past the cap, or with too few nodes left to
+/// reach it.
+fn nodes_in_view_within(
+    nodes: &[umber_core::Node],
+    in_view: impl Fn(Vec2) -> bool,
+    cap: usize,
+) -> bool {
     let mut inside = 0;
     for (i, node) in nodes.iter().enumerate() {
-        if node.at.cmpge(lo).all() && node.at.cmple(hi).all() {
+        if in_view(node.at) {
             inside += 1;
             if inside > cap {
                 return false;
@@ -454,6 +464,7 @@ struct NodesShownKey {
     path: usize,
     center: Vec2,
     zoom: f32,
+    turn: Turn,
     pivot: Vec2,
     size: Vec2,
 }
@@ -1524,8 +1535,11 @@ pub struct Editor {
     pub touches: HashMap<u64, Vec2>,
     /// The touch that owns the current stroke.
     pub drawing_touch: Option<u64>,
-    /// Pinch state: distance and midpoint at the previous sample.
-    pub pinch: Option<(f32, Vec2)>,
+    /// The two-finger gesture in progress: pan, zoom and twist.
+    pub pinch: Option<Pinch>,
+    /// What a drag turning the view has hold of. Begun afresh by the press and
+    /// read only while `Interaction::Rotating`.
+    pub turn_grip: Grip,
 
     start: Instant,
     last_sample_time: f64,
@@ -1617,6 +1631,7 @@ impl Default for Editor {
             touches: HashMap::new(),
             drawing_touch: None,
             pinch: None,
+            turn_grip: Grip::default(),
             start: Instant::now(),
             last_sample_time: 0.0,
             frame_times: [0.0; 60],
@@ -2415,6 +2430,7 @@ impl Editor {
             path: pick.path,
             center: self.camera.center,
             zoom: self.camera.zoom,
+            turn: self.camera.turn,
             pivot: self.canvas_pivot,
             size: self.canvas_size,
         };
@@ -2423,14 +2439,11 @@ impl Editor {
         {
             return shown;
         }
-        // The canvas region, recorded each frame in physical pixels, taken into
-        // the document. The camera neither rotates nor shears, so two corners
-        // say it all.
+        // The canvas region, recorded each frame in physical pixels.
         let half = self.canvas_size * 0.5;
-        let a = self.screen_to_doc(self.canvas_pivot - half);
-        let b = self.screen_to_doc(self.canvas_pivot + half);
-        let (lo, hi) = (a.min(b), a.max(b));
-        let shown = nodes_in_view_within(&path.nodes, lo, hi, cap);
+        let pivot = self.canvas_pivot;
+        let seen = self.camera.visible(pivot - half, pivot + half, pivot);
+        let shown = nodes_in_view_within(&path.nodes, |at| seen.contains(at), cap);
         self.path_nodes_seen.set(Some((key, shown)));
         shown
     }
@@ -2735,6 +2748,7 @@ impl Editor {
             | Interaction::Selecting
             | Interaction::Panning
             | Interaction::Zooming
+            | Interaction::Rotating
             | Interaction::Picking => {}
         }
     }
@@ -3002,6 +3016,49 @@ impl Editor {
     pub fn zoom_by(&mut self, factor: f32) {
         let pivot = self.canvas_pivot;
         self.camera.zoom_at(pivot, factor, pivot);
+    }
+
+    /// Turn the view by `degrees` about the centre of the canvas region, which
+    /// is [`Editor::zoom_by`]'s argument over again: a key has no pointer.
+    pub fn turn_by(&mut self, degrees: f32) {
+        let pivot = self.canvas_pivot;
+        self.camera.rotate_at(pivot, degrees, pivot);
+    }
+
+    /// Set the view upright, leaving what is in the middle of it there.
+    pub fn reset_turn(&mut self) {
+        let pivot = self.canvas_pivot;
+        self.camera.turn_to(pivot, Turn::NONE, pivot);
+    }
+
+    /// Whether a hand is turning the view right now, which is when the angle is
+    /// shown over the canvas. A pinch that is only a pinch is not.
+    pub fn turning_view(&self) -> bool {
+        self.interaction == Interaction::Rotating
+            || self.pinch.is_some_and(|pinch| pinch.twisting())
+    }
+
+    /// The fingers on the glass have moved, landed or lifted.
+    ///
+    /// Two of them are the gesture; any other number is none, and a pair that
+    /// forms again starts afresh rather than leaping from where the last one
+    /// was. The pivot is the canvas region's middle and never the window's,
+    /// because it has to be the one the composite pass is given or the canvas
+    /// slides from under the fingers.
+    pub fn pinched(&mut self) {
+        // In the order of their ids, which is arbitrary and *the same* every
+        // time. A map hands its entries over in no order at all, and two
+        // fingers swapped over is half a turn.
+        let mut down: Vec<(u64, Vec2)> = self.touches.iter().map(|(id, at)| (*id, *at)).collect();
+        down.sort_unstable_by_key(|(id, _)| *id);
+        let &[(_, a), (_, b)] = down.as_slice() else {
+            self.pinch = None;
+            return;
+        };
+        match &mut self.pinch {
+            Some(pinch) => pinch.moved(a, b, &mut self.camera, self.canvas_pivot),
+            None => self.pinch = Some(Pinch::new(a, b, self.pixels_per_point)),
+        }
     }
 
     // --- documents -------------------------------------------------------
@@ -4498,6 +4555,7 @@ mod tests {
             Interaction::Pathing,
             Interaction::Panning,
             Interaction::Zooming,
+            Interaction::Rotating,
         ] {
             ed.interaction = busy;
             assert!(!ed.aiming_pick(clear()), "{busy:?} is another gesture");
@@ -6779,36 +6837,28 @@ mod tests {
     #[test]
     fn the_node_count_stops_as_soon_as_it_knows() {
         let at = |x: f32| umber_core::Node::corner(Vec2::new(x, 0.0));
-        let (lo, hi) = (Vec2::new(0.0, -1.0), Vec2::new(10.0, 1.0));
+        let seen = |at: Vec2| (0.0..=10.0).contains(&at.x);
         // Three inside, cap two: false.
-        assert!(!nodes_in_view_within(
-            &[at(1.0), at(2.0), at(3.0)],
-            lo,
-            hi,
-            2
-        ));
+        assert!(!nodes_in_view_within(&[at(1.0), at(2.0), at(3.0)], seen, 2));
         // Exactly the cap inside, wherever they fall among the rest.
         assert!(nodes_in_view_within(
             &[at(50.0), at(1.0), at(2.0), at(60.0)],
-            lo,
-            hi,
+            seen,
             2
         ));
         assert!(nodes_in_view_within(
             &[at(1.0), at(50.0), at(60.0), at(2.0)],
-            lo,
-            hi,
+            seen,
             2
         ));
         // The last node is the one over.
         assert!(!nodes_in_view_within(
             &[at(1.0), at(50.0), at(2.0), at(3.0)],
-            lo,
-            hi,
+            seen,
             2
         ));
-        assert!(nodes_in_view_within(&[], lo, hi, 0));
-        assert!(!nodes_in_view_within(&[at(1.0)], lo, hi, 0));
+        assert!(nodes_in_view_within(&[], seen, 0));
+        assert!(!nodes_in_view_within(&[at(1.0)], seen, 0));
     }
 
     /// The cache answers for the view it was taken in, never another: panning
