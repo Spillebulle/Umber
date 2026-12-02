@@ -493,7 +493,7 @@ mod tests {
         assert!(ed.perf.running());
         let out = drawn(&ctx, &mut ed, Vec::new());
         let text = text_of(&out.shapes).join("\n");
-        assert!(text.contains("Measuring 1 of 7: As it is"), "{text}");
+        assert!(text.contains("Measuring 1 of 8: As it is"), "{text}");
         assert!(!text.contains("Measure this device"), "the dialog is in it");
 
         // Stopped, the page is back where it was with a line about it.

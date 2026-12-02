@@ -9069,7 +9069,18 @@ fn window_frame(
     params: &CompositeParams<'_>,
     canvas_at: (Vec2, Vec2),
 ) -> Vec<u8> {
-    drawn_frame(gpu, |enc, view| {
+    window_frame_and_how(gpu, canvas, params, canvas_at).0
+}
+
+/// [`window_frame`], and whether it came out of the kept picture.
+fn window_frame_and_how(
+    gpu: &Gpu,
+    canvas: &mut CanvasRenderer,
+    params: &CompositeParams<'_>,
+    canvas_at: (Vec2, Vec2),
+) -> (Vec<u8>, bool) {
+    let mut kept = false;
+    let frame = drawn_frame(gpu, |enc, view| {
         let page = canvas.prepare_screen(
             &gpu.device,
             &gpu.queue,
@@ -9096,7 +9107,9 @@ fn window_frame(
             multiview_mask: None,
         });
         canvas.draw_screen(&mut pass, &page);
-    })
+        kept = page.from_picture();
+    });
+    (frame, kept)
 }
 
 /// What `draw` puts in a 64-square offscreen target, RGBA8 row-major.
@@ -9761,7 +9774,7 @@ fn the_kept_picture_is_the_document_whatever_is_done_to_it() {
                 zoom,
                 turn: umber_core::Turn::from_degrees(turn),
             };
-            window_frame(
+            let (frame, kept) = window_frame_and_how(
                 h.gpu,
                 &mut h.canvas,
                 &CompositeParams {
@@ -9775,7 +9788,9 @@ fn the_kept_picture_is_the_document_whatever_is_done_to_it() {
                     minify: true,
                 },
                 (Vec2::ZERO, Vec2::splat(64.0)),
-            )
+            );
+            assert!(kept, "this is about the kept picture");
+            frame
         })
         .to_vec()
     }
@@ -9877,8 +9892,8 @@ fn the_kept_picture_is_the_document_whatever_is_done_to_it() {
         }),
         ("an order", true, |_, p| p.layers.swap(0, 1)),
         ("a hidden layer", true, |_, p| p.layers[0].visible = false),
-        ("a background", true, |h, p| {
-            p.layers[0].visible = true;
+        ("a layer shown", true, |_, p| p.layers[0].visible = true),
+        ("a background", true, |h, _| {
             h.set_background(Background::opaque(Color::from_srgb_u8(240, 220, 180, 255)));
         }),
         ("a mask", false, |_, p| p.layers[1].mask = Some(3)),
@@ -10058,21 +10073,20 @@ fn a_page_that_changes_every_frame_is_still_right() {
             export: false,
             minify: true,
         };
-        let got = window_frame(gpu, &mut canvas, &params, (Vec2::ZERO, Vec2::splat(64.0)));
+        let (got, kept) =
+            window_frame_and_how(gpu, &mut canvas, &params, (Vec2::ZERO, Vec2::splat(64.0)));
         let whole = composite_frame(gpu, &canvas, &params);
         let at = (32 * 64 + 32) * 4;
         assert!(
             apart(&got[at..at + 4], &whole[at..at + 4]) <= 2,
             "at {opacity}"
         );
-        got == whole
+        assert!(kept || got == whole);
+        kept
     };
-    let from_layers: Vec<bool> = [0.9, 0.8, 0.7, 0.6, 0.6, 0.6, 0.5].map(&mut look).to_vec();
-    // The flat middle cannot tell the two apart, but the page's soft edges can.
-    assert!(
-        from_layers[1..4].iter().all(|same| *same),
-        "{from_layers:?}"
-    );
+    // Nobody knows on the first change that there will be a second.
+    let kept = [0.9, 0.8, 0.7, 0.6, 0.6, 0.6, 0.5].map(&mut look);
+    assert_eq!(kept, [true, false, false, false, true, true, true]);
 }
 
 /// A **mask's** empty value is white, not zero.

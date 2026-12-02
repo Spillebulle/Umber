@@ -2222,6 +2222,14 @@ pub struct ScreenDraw {
     page: Option<(PixelRect, PageDraw)>,
 }
 
+impl ScreenDraw {
+    /// Whether the page comes out of the kept picture. The two look the same, so
+    /// a test that means one of them has to ask.
+    pub fn from_picture(&self) -> bool {
+        matches!(self.page, Some((_, PageDraw::Picture)))
+    }
+}
+
 enum PageDraw {
     /// Out of the layers, with this block of uniforms.
     Layers(u32),
