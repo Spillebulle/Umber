@@ -45,7 +45,7 @@ impl DocId {
     /// thing that may mint one is [`Session::open`], or two documents could
     /// come to share a layer array. Never compiled into the application.
     #[cfg(test)]
-    pub fn for_test(n: u64) -> Self {
+    pub const fn for_test(n: u64) -> Self {
         Self(n)
     }
 }

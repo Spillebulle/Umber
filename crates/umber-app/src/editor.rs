@@ -1440,6 +1440,12 @@ pub struct Editor {
     /// pane. Nothing on the stroke path may start reading it, or the diagnostic
     /// becomes part of what it is meant to be observing.
     pub input: crate::inputlog::InputLog,
+    /// What the last frames cost, and the run that says why.
+    ///
+    /// Above the `--- documents ---` line because it describes this machine. A
+    /// run is *about* one document and ends if another comes to the front; see
+    /// [`crate::perf::Ground`].
+    pub perf: crate::perf::Perf,
     /// What the eyedropper's magnifier is showing, or `None` for no pick aimed.
     ///
     /// Above the `--- documents ---` line with `input` and for the same reason:
@@ -1529,8 +1535,6 @@ pub struct Editor {
 
     start: Instant,
     last_sample_time: f64,
-    pub frame_times: [f32; 60],
-    pub frame_cursor: usize,
 }
 
 impl Default for Editor {
@@ -1600,6 +1604,7 @@ impl Default for Editor {
             history: History::default(),
             pressure: PressureModel::default(),
             input: crate::inputlog::InputLog::default(),
+            perf: crate::perf::Perf::default(),
             loupe: None,
             text: crate::textpanel::TextState::default(),
             font_folder: None,
@@ -1618,8 +1623,6 @@ impl Default for Editor {
             pinch: None,
             start: Instant::now(),
             last_sample_time: 0.0,
-            frame_times: [0.0; 60],
-            frame_cursor: 0,
         }
     }
 }
@@ -4126,18 +4129,56 @@ impl Editor {
             .count() as u32
     }
 
-    pub fn record_frame_time(&mut self, dt: f32) {
-        self.frame_times[self.frame_cursor] = dt;
-        self.frame_cursor = (self.frame_cursor + 1) % self.frame_times.len();
+    /// A frame is about to be drawn into a `window` of these pixels. Answers how
+    /// to draw it, which outside a measurement is always the ordinary way.
+    ///
+    /// Reads the document and writes nothing of it: see [`crate::perf`].
+    pub fn begin_frame(
+        &mut self,
+        now: Instant,
+        window: (u32, u32),
+        scale: f32,
+    ) -> crate::perf::Plan {
+        let running = self.perf.running();
+        let plan = self.perf.begin(
+            now,
+            crate::perf::Ground {
+                document: self.session.active_id(),
+                window,
+                scale,
+            },
+        );
+        if running && let Some(report) = self.perf.report.as_mut() {
+            let layers = self.layers.len();
+            report.document = format!(
+                "{} x {}, {layers} {}, seen at {:.0}%",
+                self.doc.size.x,
+                self.doc.size.y,
+                if layers == 1 { "layer" } else { "layers" },
+                self.camera.zoom * 100.0
+            );
+        }
+        plan
     }
 
-    pub fn average_fps(&self) -> f32 {
-        let sum: f32 = self.frame_times.iter().sum();
-        let n = self.frame_times.iter().filter(|t| **t > 0.0).count();
-        if n == 0 || sum <= 0.0 {
-            0.0
+    /// Why the speed of this machine cannot be measured just now, if it cannot.
+    pub fn measure_busy(&self) -> Option<crate::perf::Busy> {
+        use crate::perf::Busy;
+        if self.interaction != Interaction::Idle
+            || self.stroke.is_active()
+            // Not `touches`, which holds the finger on the button as well.
+            || self.drawing_touch.is_some()
+            || self.pinch.is_some()
+        {
+            Some(Busy::Drawing)
+        } else if self.float.is_some() {
+            Some(Busy::Transform)
+        } else if self.loading.is_some() {
+            Some(Busy::Opening)
+        } else if self.autosave.capturing() {
+            Some(Busy::Saving)
         } else {
-            n as f32 / sum
+            None
         }
     }
 

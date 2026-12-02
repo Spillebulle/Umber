@@ -5,9 +5,10 @@
 //! the right. Themes and Shortcuts are the two the design draws in full; the
 //! rest it marks as outside the prototype.
 //!
-//! Here, a tab is live only if there is something behind it that works. All but
-//! Performance are; that one is shown disabled, with a tooltip saying why,
-//! rather than opening onto a pane of controls that do nothing.
+//! Here, a tab is live only if there is something behind it that works, and all
+//! of them are now. Performance has no controls to tune anything with, because
+//! there is nothing to tune: it says what a frame costs on this machine and
+//! finds out which part of it is slow. See [`crate::perfpage`].
 //!
 //! **Pressure and Input & pen are one tab**, and the design's Pressure is the
 //! one that goes. Everything there is to set about pressure is three buttons
@@ -69,7 +70,7 @@ pub enum SettingsTab {
     InputAndPen,
     Themes,
     Shortcuts,
-    /// Designed but not built.
+    /// What a frame costs on this machine. [`crate::perfpage`]'s.
     Performance,
 }
 
@@ -80,12 +81,7 @@ impl SettingsTab {
         (SettingsTab::InputAndPen, "Input & pen", ""),
         (SettingsTab::Themes, "Themes", ""),
         (SettingsTab::Shortcuts, "Shortcuts", ""),
-        (
-            SettingsTab::Performance,
-            "Performance",
-            "The frame counter in the menu bar is the whole of it so far. There \
-             is no render budget, tile cache or prediction to tune yet.",
-        ),
+        (SettingsTab::Performance, "Performance", ""),
     ];
 }
 
@@ -124,6 +120,13 @@ pub fn show(root: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &mut UiA
         ctx.request_repaint();
     }
     prefs::flush_if_idle(&ctx, ed);
+    dialog(root, p, ed, actions);
+}
+
+/// The dialog alone, which is as much of [`show`] as a test may draw: the rest
+/// reads and writes the preferences of whoever is running it.
+pub(crate) fn dialog(root: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &mut UiActions) {
+    let ctx = root.ctx().clone();
 
     // The test strip resolves pointer events through its own copy of the
     // pressure model for as long as it is being dragged, and the drag is ended
@@ -139,6 +142,13 @@ pub fn show(root: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &mut UiA
         // Closing the dialog while a field was listening would otherwise leave
         // the canvas deaf to every shortcut.
         stop_listening(&ctx);
+        return;
+    }
+
+    // It measures the window as it is without this in front of it, and the
+    // dialog comes back by itself with the answer on it.
+    if ed.perf.running() {
+        crate::perfpage::progress(&ctx, p, ed);
         return;
     }
 
@@ -394,10 +404,7 @@ fn pane(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &mut UiActions
                         SettingsTab::InputAndPen => input_pane(ui, p, ed),
                         SettingsTab::Themes => themes_pane(ui, p, ed),
                         SettingsTab::Shortcuts => shortcuts_pane(ui, p, ed),
-                        // The rail cannot select this; a preferences file naming
-                        // it could, so it lands somewhere rather than on a blank
-                        // pane.
-                        SettingsTab::Performance => ed.ui.settings_tab = SettingsTab::General,
+                        SettingsTab::Performance => crate::perfpage::pane(ui, p, ed),
                     }
                 });
 
@@ -463,7 +470,10 @@ fn pane_header(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor) {
                 "Click any binding to rebind it. Conflicts are flagged, never \
                  silently dropped.",
             ),
-            SettingsTab::Performance => ("", ""),
+            SettingsTab::Performance => (
+                "Performance",
+                "What this device is, and how long it takes to draw.",
+            ),
         };
         // Bounded, and told to wrap. A blurb is the longest run of text above
         // the fold, and a label in this horizontal layout would otherwise
@@ -3954,6 +3964,7 @@ mod tests {
             SettingsTab::InputAndPen,
             SettingsTab::Themes,
             SettingsTab::Shortcuts,
+            SettingsTab::Performance,
         ] {
             let width = measure(Some(tab)).x;
             assert!(
@@ -4446,6 +4457,7 @@ mod tests {
             SettingsTab::InputAndPen,
             SettingsTab::Themes,
             SettingsTab::Shortcuts,
+            SettingsTab::Performance,
         ] {
             let height = measure(Some(tab)).y;
             assert!(
