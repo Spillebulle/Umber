@@ -261,7 +261,14 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // sampling forbids. That is also why the filter's tap count comes out of a
     // uniform rather than out of `fwidth` — a derivative would be the natural
     // way to get a footprint and cannot be asked for here.
-    let coverage = scratch_box(stroke_tex, uv, spread).r;
+    //
+    // Read only while there is a stroke: `active_index` is past every draw while
+    // the scratch is empty. It is the size of the canvas and every pixel would
+    // otherwise pay for it on every frame, to be told zero.
+    var coverage = 0.0;
+    if (v.active_index < v.layer_count) {
+        coverage = scratch_box(stroke_tex, uv, spread).r;
+    }
 
     // The layer array is a tile atlas, so its texels are not at `uv` and there
     // is nothing to hand a sampler. `tile_bilinear` is the tap, reconstructed
@@ -291,14 +298,26 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let has_mask = extra.y > 0.5;
         let clipped = extra.z > 0.5;
 
-        // Sampled before the visibility test now, because a hidden layer still
-        // has to bound whatever is clipped to it — to nothing. Two fetches for
-        // a layer that contributes no pixels is the price of that being one
-        // rule rather than two.
+        // A hidden layer still has to bound whatever is clipped to it, to
+        // nothing, and that is all it does.
+        if (!visible || opacity <= 0.0) {
+            if (!clipped) {
+                clip_alpha = 0.0;
+            }
+            continue;
+        }
+
         // A layer's empty value is transparent black, which is what a tile
         // nobody has painted into reads as — byte for byte what a dense slice
         // held there.
-        var lay = tile_box(layer_tex, page_table, slot, doc, spread, doc_texels, vec4<f32>(0.0));
+        //
+        // A layer with nothing stored anywhere says so in `extra.w` and is not
+        // asked. It is still here, because a clipped run may answer to it and a
+        // stroke may be going onto it.
+        var lay = vec4<f32>(0.0);
+        if (extra.w < 0.5) {
+            lay = tile_box(layer_tex, page_table, slot, doc, spread, doc_texels, vec4<f32>(0.0));
+        }
         let stroke_here = i == v.active_index;
         let cov = coverage * v.stroke_color.a;
 
@@ -374,11 +393,7 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         if (clipped) {
             lay = lay * clip_alpha;
         } else {
-            clip_alpha = select(0.0, lay.a, visible && opacity > 0.0);
-        }
-
-        if (!visible || opacity <= 0.0) {
-            continue;
+            clip_alpha = lay.a;
         }
 
         // Scaling a premultiplied colour by opacity is correct as-is.

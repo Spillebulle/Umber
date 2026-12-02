@@ -4,7 +4,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{UVec2, Vec2};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use umber_core::tile::{Entry, Fragment, Grid, TILE};
 use umber_core::{
     Affine, Anchor, Background, BlendMode, BrushMode, Camera, CanvasCopy, Color, Dab, Effect,
@@ -2203,6 +2203,59 @@ pub enum Screen {
     Unchecked(wgpu::RenderPipeline),
 }
 
+/// How many composites one submission can hold: see
+/// [`CanvasRenderer::write_view`]. A frame has at most three, the window's, the
+/// smudge probe's and the autosave preview's.
+const VIEW_BLOCKS: u32 = 8;
+
+/// The window's composite, worked out and not yet drawn. See
+/// [`CanvasRenderer::prepare_screen`].
+pub struct ScreenDraw {
+    block: u32,
+    layers: Vec<LayerDraw>,
+    /// `None` where no part of the page is in view.
+    area: Option<PixelRect>,
+}
+
+/// The pixels of the window the page can be seen in: the box round it, turned
+/// as the camera turns it, inside `canvas`.
+///
+/// A pixel more on every side than the arithmetic says, because what it decides
+/// is where the shader is *not* run. A pixel too many costs nothing, and the
+/// shader draws the surround there itself.
+fn page_on_screen(
+    camera: &Camera,
+    pivot: Vec2,
+    page: Vec2,
+    canvas: (Vec2, Vec2),
+    window: UVec2,
+) -> Option<PixelRect> {
+    let corners = [
+        Vec2::ZERO,
+        Vec2::new(page.x, 0.0),
+        Vec2::new(0.0, page.y),
+        page,
+    ]
+    .map(|p| camera.doc_to_screen(p, pivot));
+    let lo = corners[1..].iter().fold(corners[0], |a, b| a.min(*b));
+    let hi = corners[1..].iter().fold(corners[0], |a, b| a.max(*b));
+    // Where the two do not meet there is nothing to draw, and the margin below
+    // would say there was.
+    let (lo, hi) = (lo.max(canvas.0), hi.min(canvas.1));
+    if !lo.cmplt(hi).all() {
+        return None;
+    }
+    let window = window.as_vec2();
+    let lo = (lo.floor() - 1.0).clamp(Vec2::ZERO, window);
+    let hi = (hi.ceil() + 1.0).clamp(Vec2::ZERO, window);
+    lo.cmplt(hi).all().then(|| PixelRect {
+        x: lo.x as u32,
+        y: lo.y as u32,
+        width: (hi.x - lo.x) as u32,
+        height: (hi.y - lo.y) as u32,
+    })
+}
+
 /// Everything the composite pass needs for a frame.
 pub struct CompositeParams<'a> {
     pub camera: &'a Camera,
@@ -2350,7 +2403,7 @@ struct ViewUniforms {
     _pad0: f32,
     /// (opacity, blend, slot, visible) per draw.
     layers: [[f32; 4]; MAX_DRAWS],
-    /// (mask slot, has mask, clipped, unused) per draw. See the WGSL struct for
+    /// (mask slot, has mask, clipped, blank) per draw. See the WGSL struct for
     /// why this is a second array rather than bits in the first.
     extra: [[f32; 4]; MAX_DRAWS],
 }
@@ -3300,6 +3353,18 @@ impl LayerStore {
         self.entries[self.slot_at(slot) + self.grid.index(tile.0, tile.1)]
     }
 
+    /// Whether a slot stores nothing at all. A slot past the table is not
+    /// blank, so that whatever reads it is asked rather than skipped.
+    fn is_blank(&self, slot: u32) -> bool {
+        if slot as usize >= MAX_SLOTS {
+            return false;
+        }
+        let at = self.slot_at(slot);
+        !self.entries[at..at + self.grid.tiles_per_page() as usize]
+            .iter()
+            .any(|e| e.is_backed())
+    }
+
     /// Every tile of a slot that is stored somewhere, with where.
     fn backed(&self, slot: u32) -> impl Iterator<Item = ((u32, u32), Entry)> + '_ {
         let base = self.slot_at(slot);
@@ -3651,7 +3716,17 @@ pub struct CanvasRenderer {
     grain_params: (f32, f32),
 
     composite_bind_group: wgpu::BindGroup,
+    /// [`VIEW_BLOCKS`] blocks of [`ViewUniforms`], each composite taking the
+    /// next. See [`Self::write_view`].
     view_uniforms: wgpu::Buffer,
+    /// From one block to the next, which is the device's alignment and not the
+    /// size of the struct.
+    view_stride: u32,
+    /// The block the next composite writes. A composite takes `&self`.
+    next_view: AtomicU32,
+    /// Whether the scratch may hold anything. Dabs have been drawn into it since
+    /// it was last wiped, and only then does the composite read it.
+    scratch_wet: bool,
 
     commit_bind_group: wgpu::BindGroup,
     commit_uniforms: wgpu::Buffer,
@@ -3823,7 +3898,18 @@ impl Shared {
         let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("composite-bgl"),
             entries: &[
-                uniform_entry(0),
+                // A block to each composite, for the reason the commit's is
+                // below. See [`CanvasRenderer::write_view`].
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
                 texture_array_entry(1),
                 texture_entry(2),
                 sampler_entry(3),
@@ -4561,9 +4647,11 @@ impl CanvasRenderer {
             &tip_color_view,
         );
 
+        let view_stride = (std::mem::size_of::<ViewUniforms>() as u32)
+            .next_multiple_of(device.limits().min_uniform_buffer_offset_alignment);
         let view_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("view-uniforms"),
-            size: std::mem::size_of::<ViewUniforms>() as u64,
+            size: u64::from(view_stride * VIEW_BLOCKS),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -4643,6 +4731,9 @@ impl CanvasRenderer {
             dab_state: DabUniforms::plain(doc_size),
             composite_bind_group,
             view_uniforms,
+            view_stride,
+            next_view: AtomicU32::new(0),
+            scratch_wet: false,
             commit_bind_group,
             commit_uniforms,
             float: None,
@@ -5684,6 +5775,7 @@ impl CanvasRenderer {
         // contract above. Reallocated rather than copied, and it starts clear
         // like any freshly allocated target.
         self.stroke = make_stroke_texture(device, new_size);
+        self.scratch_wet = false;
         self.stroke_view = self
             .stroke
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -6069,6 +6161,7 @@ impl CanvasRenderer {
         if dabs.is_empty() {
             return;
         }
+        self.scratch_wet = true;
         let colored = style.per_dab_color;
         if colored {
             self.ensure_stroke_color(device, encoder);
@@ -6169,9 +6262,9 @@ impl CanvasRenderer {
     /// * **The loops** end at `layer_count` and at a count of taps that is
     ///   clamped to four, so none needs a counter to stop it.
     /// * **A float that is not a number** would be an undefined index. Nothing
-    ///   here can make one: the zoom and the document's size are positive, a turn is
-    ///   always a finite one, and
-    ///   naga clamps the conversion whatever the checks are set to.
+    ///   here can make one: the zoom and the document's size are positive, a
+    ///   turn is always a finite one, and naga clamps the conversion whatever
+    ///   the checks are set to.
     ///
     /// CLAUDE.md records a table load out of bounds answering zero, which is a
     /// legal entry. That was the *mutated* shader, with the clamp above deleted
@@ -6249,6 +6342,121 @@ impl CanvasRenderer {
         params: &CompositeParams<'_>,
         background: [f32; 4],
     ) {
+        let block = self.write_view(queue, params, background);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("composite-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        // `export` means both "straight alpha, no checkerboard" and "this is
+        // not the window", and the two always travel together: every offscreen
+        // target Umber composites into is `OFFSCREEN_FORMAT`.
+        if params.export {
+            pass.set_pipeline(&self.shared.composite_offscreen_pipeline);
+            self.draw_view(&mut pass, block);
+        } else {
+            self.draw_window(&mut pass, block, params.layers);
+        }
+    }
+
+    /// Work out what the window's composite needs, for [`Self::draw_screen`] to
+    /// draw inside a pass that is the caller's.
+    ///
+    /// The window is one render pass and not two. A phone or a tablet draws in
+    /// tiles, and a pass that carries on from another has to bring the whole
+    /// window back from memory and then put it away again.
+    ///
+    /// `canvas` is the part of the window no panel covers, as two corners in its
+    /// pixels, and `window` is how large it is. Nothing is drawn outside the one
+    /// or off the page: the caller clears the pass to `params.backdrop`, which
+    /// is what the composite would have put there.
+    pub fn prepare_screen(
+        &self,
+        queue: &wgpu::Queue,
+        params: &CompositeParams<'_>,
+        canvas: (Vec2, Vec2),
+        window: UVec2,
+    ) -> ScreenDraw {
+        ScreenDraw {
+            block: self.write_view(queue, params, self.background),
+            layers: params.layers.to_vec(),
+            area: page_on_screen(
+                params.camera,
+                params.pivot,
+                self.doc_size.as_vec2(),
+                canvas,
+                window,
+            ),
+        }
+    }
+
+    /// Draw what [`Self::prepare_screen`] prepared.
+    ///
+    /// The scissor is left where the page was, so anything drawn afterwards in
+    /// the same pass has to set its own. egui does, for every mesh.
+    pub fn draw_screen(&self, pass: &mut wgpu::RenderPass<'_>, screen: &ScreenDraw) {
+        let Some(area) = screen.area else { return };
+        pass.set_scissor_rect(area.x, area.y, area.width, area.height);
+        self.draw_window(pass, screen.block, &screen.layers);
+    }
+
+    fn draw_window(&self, pass: &mut wgpu::RenderPass<'_>, block: u32, layers: &[LayerDraw]) {
+        pass.set_pipeline(match &self.screen {
+            Screen::Shipped => &self.shared.composite_pipeline,
+            // The pass has cleared the window and that is the picture.
+            Screen::Flat => return,
+            // Every draw is asked, because a slice past the table is the one
+            // index here that comes from a caller. See `unchecked_composite`.
+            Screen::Unchecked(pipeline) => {
+                let held = |slot: u32| (slot as usize) < MAX_SLOTS;
+                if layers
+                    .iter()
+                    .all(|l| held(l.slot) && l.mask.is_none_or(held))
+                {
+                    pipeline
+                } else {
+                    &self.shared.composite_pipeline
+                }
+            }
+        });
+        self.draw_view(pass, block);
+    }
+
+    fn draw_view(&self, pass: &mut wgpu::RenderPass<'_>, block: u32) {
+        pass.set_bind_group(0, &self.composite_bind_group, &[block]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Put one composite's uniforms where it alone will read them, and say
+    /// where.
+    ///
+    /// **A block to each, and not one for all of them.** `write_buffer` is
+    /// carried out before the commands of the submission it goes with, so with
+    /// one block every composite in an encoder drew with the *last* one's
+    /// uniforms, and the window is last. The smudging brush picked up its colour
+    /// through the window's camera, and the flattened preview an autosave files
+    /// was a picture of the window.
+    ///
+    /// The blocks are used in turn and come round after [`VIEW_BLOCKS`], which
+    /// is how many composites one submission can hold.
+    fn write_view(
+        &self,
+        queue: &wgpu::Queue,
+        params: &CompositeParams<'_>,
+        background: [f32; 4],
+    ) -> u32 {
+        let block = self.next_view.fetch_add(1, Ordering::Relaxed) % VIEW_BLOCKS * self.view_stride;
         let scale = 1.0 / params.camera.zoom;
         // Where one screen pixel across and one down go in the document. The
         // view is only ever turned and scaled, so the first says everything and
@@ -6297,14 +6505,20 @@ impl CanvasRenderer {
                 src.mask.unwrap_or(src.slot) as f32,
                 if src.mask.is_some() { 1.0 } else { 0.0 },
                 if src.clipped { 1.0 } else { 0.0 },
-                0.0,
+                // Nothing stored anywhere on it, so every tap of it would be
+                // transparent.
+                if self.layers.is_blank(src.slot) {
+                    1.0
+                } else {
+                    0.0
+                },
             ];
         }
 
         let color = params.stroke.color;
         queue.write_buffer(
             &self.view_uniforms,
-            0,
+            u64::from(block),
             bytemuck::bytes_of(&ViewUniforms {
                 scale: [across.x, down.y],
                 // Each is multiplied by the *other* screen axis.
@@ -6329,7 +6543,13 @@ impl CanvasRenderer {
                 background,
                 layer_count: count as u32,
                 stroke_mode: mode_index(params.stroke.mode),
-                active_index: params.active_index,
+                // An index no draw has, where the scratch is empty: a stroke that
+                // marks nothing is no stroke, and the shader then never reads it.
+                active_index: if self.scratch_wet {
+                    params.active_index
+                } else {
+                    u32::MAX
+                },
                 checker: 8.0,
                 is_export: if params.export { 1 } else { 0 },
                 per_dab_color: u32::from(params.stroke.per_dab_color),
@@ -6344,48 +6564,7 @@ impl CanvasRenderer {
                 extra,
             }),
         );
-
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("composite-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        // `export` means both "straight alpha, no checkerboard" and "this is
-        // not the window", and the two always travel together: every offscreen
-        // target Umber composites into is `OFFSCREEN_FORMAT`.
-        pass.set_pipeline(match (&self.screen, params.export) {
-            (_, true) => &self.shared.composite_offscreen_pipeline,
-            (Screen::Shipped, false) => &self.shared.composite_pipeline,
-            // The pass has cleared the window and that is the picture.
-            (Screen::Flat, false) => return,
-            // Every draw is asked, because a slice past the table is the one
-            // index here that comes from a caller. See `unchecked_composite`.
-            (Screen::Unchecked(pipeline), false) => {
-                let held = |slot: u32| (slot as usize) < MAX_SLOTS;
-                if params
-                    .layers
-                    .iter()
-                    .all(|l| held(l.slot) && l.mask.is_none_or(held))
-                {
-                    pipeline
-                } else {
-                    &self.shared.composite_pipeline
-                }
-            }
-        });
-        pass.set_bind_group(0, &self.composite_bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        block
     }
 
     /// Bake the scratch stroke into `slot` over `rect`, then clear the scratch.
@@ -6914,6 +7093,7 @@ impl CanvasRenderer {
     /// sites remembering. It takes a device for that and for nothing else.
     pub fn clear_stroke(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
         clear_view(encoder, &self.stroke_view, "clear-stroke");
+        self.scratch_wet = false;
         if !self.has_stroke_color {
             return;
         }
@@ -8120,7 +8300,7 @@ impl CanvasRenderer {
                 layers,
                 // No stroke in flight: exporting mid-stroke should write what
                 // is committed, not a half-finished dab.
-                active_index: 0,
+                active_index: u32::MAX,
                 stroke: StrokeStyle {
                     opacity: 0.0,
                     ..Default::default()
@@ -8345,7 +8525,7 @@ impl CanvasRenderer {
                 camera: &camera,
                 pivot,
                 layers,
-                active_index: 0,
+                active_index: u32::MAX,
                 stroke: StrokeStyle {
                     opacity: 0.0,
                     ..Default::default()
@@ -11698,7 +11878,12 @@ fn make_composite_bind_group(
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: uniforms.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: uniforms,
+                    offset: 0,
+                    // One block, for the reason the commit's binds one.
+                    size: wgpu::BufferSize::new(std::mem::size_of::<ViewUniforms>() as u64),
+                }),
             },
             wgpu::BindGroupEntry {
                 binding: 1,

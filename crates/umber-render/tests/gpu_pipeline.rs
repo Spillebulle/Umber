@@ -4486,6 +4486,245 @@ fn a_probe_still_in_flight_is_not_reused_by_the_next_stroke() {
     );
 }
 
+/// The window's composite goes into the encoder the probe and the autosave's
+/// preview are in, after both, and looks somewhere else. Each has to come out as
+/// it does alone.
+///
+/// They shared one uniform buffer once, and a buffer written twice before a
+/// submission holds the second value for all of it. Every other test here
+/// submits the two apart, which is why none of them said.
+#[test]
+fn a_composite_beside_the_windows_keeps_its_own_view() {
+    let mut h = harness_or_skip!();
+    h.fill(0, Color::from_srgb_u8(200, 20, 20, 255));
+    h.stamp(&[dab(14.0, 14.0, 9.0, 1.0)]);
+    let blue = Color::from_srgb_u8(20, 20, 200, 255);
+    h.commit_to(0, blue, 1.0, BrushMode::Paint);
+    let stack = [layer(0, 1.0, BlendMode::Normal)];
+    let flat = h.canvas.export_rgba(&h.gpu.device, &h.gpu.queue, &stack);
+
+    // The window at four times life size over the far corner, which is red.
+    let window = |h: &Harness, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView| {
+        h.canvas.composite(
+            &h.gpu.queue,
+            enc,
+            view,
+            &CompositeParams {
+                camera: &Camera {
+                    center: Vec2::splat(50.0),
+                    zoom: 4.0,
+                    turn: umber_core::Turn::NONE,
+                },
+                pivot: Vec2::splat(32.0),
+                layers: &stack,
+                active_index: 0,
+                stroke: StrokeStyle::default(),
+                backdrop: [0.0; 3],
+                export: false,
+                minify: true,
+            },
+        );
+    };
+
+    assert!(h.canvas.begin_capture(&[0], &stack));
+    let (mut picked, mut merged) = (None, None);
+    for _ in 0..4000 {
+        drawn_frame(h.gpu, |enc, view| {
+            h.canvas.drive_capture(&h.gpu.device, &h.gpu.queue, enc);
+            h.canvas.probe_canvas(
+                &h.gpu.device,
+                &h.gpu.queue,
+                enc,
+                &ProbeParams {
+                    layers: &stack,
+                    active_index: 0,
+                    stroke: StrokeStyle::default(),
+                    doc_point: Vec2::splat(14.0),
+                    radius: 4.0,
+                },
+            );
+            window(&h, enc, view);
+        });
+        h.canvas.submit_capture();
+        h.canvas.submit_probes();
+        let _ = h.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        picked = h.canvas.take_probe(&h.gpu.device).or(picked);
+        while h.canvas.take_capture_slice().is_some() {}
+        merged = h.canvas.take_capture(&h.gpu.device).or(merged);
+        if picked.is_some() && merged.is_some() {
+            break;
+        }
+    }
+    let picked = picked.expect("the probe never came home");
+    assert!(
+        picked[2] > 0.5 && picked[0] < 0.05,
+        "the brush is on blue and picked up {picked:?}"
+    );
+    assert!(
+        merged.expect("the capture never came home").merged == flat,
+        "the autosave's preview is not the picture"
+    );
+}
+
+/// The window is drawn in a pass it shares with the interface, over the part of
+/// the page that is in view. That has to be the picture the whole-window
+/// composite draws, and the surround wherever it stops.
+#[test]
+fn the_windows_shared_pass_draws_what_the_whole_composite_does() {
+    let mut h = harness_or_skip!();
+    h.stamp(&[dab(20.0, 24.0, 18.0, 0.4), dab(44.0, 40.0, 14.0, 0.9)]);
+    let green = Color::from_srgb_u8(30, 160, 90, 255);
+    h.commit_to(0, green, 0.8, BrushMode::Paint);
+    let stack = [layer(0, 1.0, BlendMode::Normal)];
+    let surround = [13u8, 14, 16];
+    let backdrop = surround.map(|c| f32::from(c) / 255.0);
+
+    // All of the window, a canvas with panels round it, and one at a size the
+    // pixel grid does not hold.
+    let canvases = [
+        (Vec2::ZERO, Vec2::splat(64.0)),
+        (Vec2::new(9.0, 4.0), Vec2::new(50.0, 61.0)),
+        (Vec2::new(9.5, 4.25), Vec2::new(50.5, 60.75)),
+    ];
+    let mut cut = 0;
+    for (lo, hi) in canvases {
+        for (zoom, turn, center) in [
+            (1.0, 0.0, Vec2::splat(32.0)),
+            (0.45, 0.0, Vec2::splat(32.0)),
+            (0.5, 30.0, Vec2::new(20.0, 40.0)),
+            (3.0, -90.0, Vec2::new(60.0, 10.0)),
+            (0.7, 45.0, Vec2::new(-20.0, 70.0)),
+            // Nowhere near.
+            (1.0, 0.0, Vec2::splat(4000.0)),
+        ] {
+            let camera = Camera {
+                center,
+                zoom,
+                turn: umber_core::Turn::from_degrees(turn),
+            };
+            let params = CompositeParams {
+                camera: &camera,
+                pivot: (lo + hi) * 0.5,
+                layers: &stack,
+                active_index: 0,
+                stroke: StrokeStyle::default(),
+                backdrop,
+                export: false,
+                minify: true,
+            };
+            let whole = composite_frame(h.gpu, &h.canvas, &params);
+            let shared = drawn_frame(h.gpu, |enc, view| {
+                let page =
+                    h.canvas
+                        .prepare_screen(&h.gpu.queue, &params, (lo, hi), UVec2::splat(64));
+                let [r, g, b] = backdrop.map(f64::from);
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                h.canvas.draw_screen(&mut pass, &page);
+            });
+            for y in 0..64u32 {
+                for x in 0..64u32 {
+                    let at = ((y * 64 + x) * 4) as usize;
+                    let (is, was) = (&shared[at..at + 4], &whole[at..at + 4]);
+                    let p = Vec2::new(x as f32, y as f32);
+                    // A pixel any part of which the canvas covers.
+                    let inside = (p + 1.0).cmpgt(lo).all() && p.cmplt(hi).all();
+                    if inside {
+                        assert_eq!(is, was, "{camera:?} in {lo}..{hi} at {x}, {y}");
+                    } else if is != was {
+                        // Under a panel, and not drawn.
+                        assert_eq!(is[..3], surround, "{camera:?} at {x}, {y}");
+                        cut += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        cut > 500,
+        "only {cut} pixels under the panels were left out"
+    );
+}
+
+/// A layer that stores nothing is not read, and is still what the clipped layer
+/// above it answers to. So is one that is hidden.
+#[test]
+fn a_blank_layer_still_bounds_what_is_clipped_to_it() {
+    let mut h = harness_or_skip!();
+    h.canvas.ensure_slots(&h.gpu.device, &h.gpu.queue, 3);
+    fill_slot(&mut h, 0, [200, 40, 40, 255]);
+    fill_slot(&mut h, 2, [255, 255, 255, 255]);
+    let under = layer(0, 1.0, BlendMode::Normal);
+    let mut clipped = layer(2, 1.0, BlendMode::Normal);
+    clipped.clipped = true;
+
+    let blank = layer(1, 1.0, BlendMode::Normal);
+    assert_eq!(h.canvas.backed_tiles(1), 0);
+    let mut hidden = layer(0, 1.0, BlendMode::Normal);
+    hidden.visible = false;
+    let faded = layer(0, 0.0, BlendMode::Normal);
+    for base in [blank, hidden, faded] {
+        assert_near(
+            h.composite_pixel(&[under, base, clipped], 32, 32),
+            [200, 40, 40],
+            1,
+            "a clipped layer over nothing shows nothing",
+        );
+    }
+    // The run above it starts again at the next layer that has something.
+    assert_near(
+        h.composite_pixel(&[blank, under, clipped], 32, 32),
+        [255, 255, 255],
+        1,
+        "a blank layer under the base says nothing about it",
+    );
+
+    // And a stroke on a blank layer shows before it is committed.
+    h.stamp(&[dab(32.0, 32.0, 20.0, 1.0)]);
+    let px = drawn_frame(h.gpu, |enc, view| {
+        h.canvas.composite(
+            &h.gpu.queue,
+            enc,
+            view,
+            &CompositeParams {
+                camera: &Camera::fit(Vec2::splat(64.0), Vec2::splat(64.0)),
+                pivot: Vec2::splat(32.0),
+                layers: &[under, blank],
+                active_index: 1,
+                stroke: StrokeStyle {
+                    color: Color::from_srgb_u8(20, 20, 200, 255),
+                    opacity: 1.0,
+                    ..StrokeStyle::default()
+                },
+                backdrop: [0.0; 3],
+                export: false,
+                minify: true,
+            },
+        );
+    });
+    let at = (32 * 64 + 32) * 4;
+    assert_near(
+        [px[at], px[at + 1], px[at + 2], px[at + 3]],
+        [20, 20, 200],
+        1,
+        "the first stroke on a new layer",
+    );
+}
+
 /// Record one probe into `enc`, with the parameters the other probe tests use.
 fn record_probe(h: &mut Harness, stack: &[LayerDraw], enc: &mut wgpu::CommandEncoder) {
     h.canvas.probe_canvas(
@@ -8836,6 +9075,16 @@ fn tiled_view(
 /// Composite with `params` into a 64-square offscreen target and hand back the
 /// whole frame, RGBA8 row-major.
 fn composite_frame(gpu: &Gpu, canvas: &CanvasRenderer, params: &CompositeParams<'_>) -> Vec<u8> {
+    drawn_frame(gpu, |enc, view| {
+        canvas.composite(&gpu.queue, enc, view, params)
+    })
+}
+
+/// What `draw` puts in a 64-square offscreen target, RGBA8 row-major.
+fn drawn_frame(
+    gpu: &Gpu,
+    draw: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView),
+) -> Vec<u8> {
     const VIEW: u32 = 64;
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("tiled-target"),
@@ -8855,7 +9104,7 @@ fn composite_frame(gpu: &Gpu, canvas: &CanvasRenderer, params: &CompositeParams<
     let mut enc = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    canvas.composite(&gpu.queue, &mut enc, &view, params);
+    draw(&mut enc, &view);
     let row = VIEW * 4;
     let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("tiled-readback"),

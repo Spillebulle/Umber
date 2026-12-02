@@ -5124,25 +5124,29 @@ impl UmberApp {
             self.editor.doc.size.as_vec2(),
             Vec2::new(gfx.config.width as f32, gfx.config.height as f32),
         );
-        canvas.composite(
+        let backdrop = self.editor.palette().backdrop_display();
+        let (middle, half) = (self.editor.canvas_pivot, self.editor.canvas_size * 0.5);
+        let page = canvas.prepare_screen(
             &gfx.gpu.queue,
-            &mut encoder,
-            &view,
             &CompositeParams {
                 camera: &camera,
                 pivot: self.editor.canvas_pivot,
                 layers: &layer_draws,
                 active_index: active_draw,
                 stroke: self.editor.stroke_style,
-                backdrop: self.editor.palette().backdrop_display(),
+                backdrop,
                 export: false,
                 // The one call that is the screen, and therefore the only one
                 // that filters. Free at zoom 1 and above, where the footprint
                 // is zero and the tap is the one it always was.
                 minify: true,
             },
+            (middle - half, middle + half),
+            UVec2::new(
+                surface_texture.texture.width(),
+                surface_texture.texture.height(),
+            ),
         );
-        canvas.set_screen(Screen::Shipped);
 
         // --- egui on top ---
         // Tessellated and uploaded above, before the surface was acquired.
@@ -5157,26 +5161,35 @@ impl UmberApp {
             &paint_jobs,
             &screen_descriptor,
         );
-        if plan.interface {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("egui"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            gfx.egui_renderer
-                .render(&mut pass.forget_lifetime(), &paint_jobs, &screen_descriptor);
+        {
+            // The canvas and the interface in one pass: see `prepare_screen`,
+            // which is also why the surround is the clear.
+            let [r, g, b] = backdrop.map(f64::from);
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("window"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            canvas.draw_screen(&mut pass, &page);
+            if plan.interface {
+                gfx.egui_renderer
+                    .render(&mut pass, &paint_jobs, &screen_descriptor);
+            }
         }
+        canvas.set_screen(Screen::Shipped);
         marks.mark(perf::Phase::Record, std::time::Instant::now());
         // Submit, and only then give egui's finished textures back. The two are
         // one call because they must not be separable — see `submit_frame`.
