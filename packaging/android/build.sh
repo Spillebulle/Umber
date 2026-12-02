@@ -10,10 +10,8 @@
 # Gradle 9 on the path, and ANDROID_HOME naming an SDK that holds
 # platforms;android-36, build-tools;36.0.0 and ndk;28.2.13676358.
 #
-# Signing is four variables, and all four or none:
-#   ANDROID_KEYSTORE_FILE, ANDROID_KEYSTORE_PASSWORD,
-#   ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
-# With none, the package is signed with this machine's debug key. That installs
+# Signing is ANDROID_KEYSTORE_FILE and ANDROID_KEYSTORE_PASSWORD. With neither,
+# the package is signed with this machine's debug key. That installs
 # and runs, and must never be released: Android updates a copy only with the key
 # it was installed under, so everybody who took it would be stuck on it.
 # UMBER_RELEASE=1 refuses to build one, and the release workflow sets it on a
@@ -54,6 +52,19 @@ cargo ndk -t "$abi" --platform 28 -o "$libs" build --release -p umber-app
 if command -v cygpath > /dev/null; then libs=$(cygpath -m "$libs"); fi
 gradle -p packaging/android --no-daemon -PumberLibs="$libs" assembleRelease
 
-cp packaging/android/app/build/outputs/apk/release/app-release.apk \
-    "$out/umber-$version-android-$name.apk"
+apk=packaging/android/app/build/outputs/apk/release/app-release.apk
+
+# A release signed with the wrong key cannot be taken back: whoever installs it
+# is refused every later one. So the package is asked whose it is.
+if [ -n "${ANDROID_KEYSTORE_FILE:-}" ]; then
+    want=$(tr -d ' \r\n' < packaging/android/release-key.sha256)
+    signer="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+    [ -f "$signer" ] || signer="$signer.bat"
+    "$signer" verify --print-certs "$apk" | grep -q "SHA-256 digest: $want" || {
+        echo "the package is not signed with the key in release-key.sha256" >&2
+        exit 1
+    }
+fi
+
+cp "$apk" "$out/umber-$version-android-$name.apk"
 ls -l "$out/umber-$version-android-$name.apk"

@@ -318,10 +318,47 @@ jobs:
           path: out/*
           if-no-files-found: error
 
+  # --- Android ----------------------------------------------------------------
+  #
+  # Signed with the one key every release is signed with, because Android
+  # updates a copy only with the key it was installed under. On a tag `build.sh`
+  # refuses to build without it, and checks the package against
+  # `release-key.sha256`; a rehearsal without the secrets is signed with a
+  # throwaway key and published nowhere.
+  android:
+    name: build Android
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - uses: ./.github/actions/android-setup
+
+      - name: Build
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          UMBER_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
+        run: |
+          set -eu
+          if [ -n "$KEYSTORE" ]; then
+            export ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/umber-release.jks"
+            printf '%s' "$KEYSTORE" | base64 -d > "$ANDROID_KEYSTORE_FILE"
+          fi
+          sh packaging/android/build.sh arm64-v8a dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: dist/*.apk
+          if-no-files-found: error
+
   # --- publish ---------------------------------------------------------------
   publish:
     name: publish
-    needs: [build, arch, flatpak]
+    needs: [build, arch, flatpak, android]
     runs-on: ubuntu-latest
     # A manual run builds and packages but must not publish: there is no tag to
     # attach a release to, and inventing one would be a release nobody asked

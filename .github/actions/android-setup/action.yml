@@ -1,0 +1,27 @@
+name: Android tools
+description: What packaging/android/build.sh needs. CI and the release share it, so the two cannot build with different ones.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '21'
+
+    - uses: gradle/actions/setup-gradle@v4
+      with:
+        gradle-version: '9.9.3'
+
+    - name: SDK, NDK and cargo-ndk
+      shell: bash
+      run: |
+        set -eu
+        rustup target add aarch64-linux-android
+        # `yes` is ended by the pipe closing, which `pipefail` calls a failure.
+        set +o pipefail
+        yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+          'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' > /dev/null
+        set -o pipefail
+        test -d "$ANDROID_HOME/ndk/28.2.13676358"
+        echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+        command -v cargo-ndk > /dev/null || cargo install cargo-ndk --version 4.1.2 --locked

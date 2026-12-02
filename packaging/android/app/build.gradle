@@ -49,8 +49,9 @@ android {
             if (keystore) {
                 storeFile = new File(keystore)
                 storePassword = System.getenv('ANDROID_KEYSTORE_PASSWORD')
-                keyAlias = System.getenv('ANDROID_KEY_ALIAS')
-                keyPassword = System.getenv('ANDROID_KEY_PASSWORD')
+                keyAlias = 'umber'
+                // A PKCS12 store has one password for itself and what is in it.
+                keyPassword = System.getenv('ANDROID_KEYSTORE_PASSWORD')
             }
         }
     }

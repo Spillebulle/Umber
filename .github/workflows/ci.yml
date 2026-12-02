@@ -32,10 +32,11 @@ jobs:
       - name: Parse
         run: |
           python3 - <<'PY'
-          import sys, xml.dom.minidom, yaml
+          import glob, sys, xml.dom.minidom, yaml
           bad = False
           for f in ['packaging/windows/umber.wxs',
-                    'packaging/io.github.spillebulle.umber.metainfo.xml']:
+                    'packaging/io.github.spillebulle.umber.metainfo.xml',
+                    *glob.glob('packaging/android/app/src/main/**/*.xml', recursive=True)]:
               try:
                   xml.dom.minidom.parse(f)
               except Exception as e:
@@ -43,6 +44,7 @@ jobs:
                   print(f'{f}: {e}')
           for f in ['.github/workflows/ci.yml',
                     '.github/workflows/release.yml',
+                    '.github/actions/android-setup/action.yml',
                     'packaging/linux/io.github.spillebulle.umber.yml']:
               try:
                   yaml.safe_load(open(f, encoding='utf-8'))
@@ -55,7 +57,7 @@ jobs:
       - name: Shell syntax
         run: |
           for f in packaging/linux/build-packages.sh packaging/linux/umber.install \
-                   packaging/check.sh tools/*.sh; do
+                   packaging/check.sh packaging/android/*.sh tools/*.sh; do
             bash -n "$f"
           done
 
@@ -70,6 +72,29 @@ jobs:
       # to find out — see the header of the script.
       - name: Metadata consistency
         run: sh packaging/check.sh
+
+      # Nothing compiles the Java half of the Android build against the Rust
+      # half, so a rename on one side is a crash on somebody's tablet.
+      - name: Android, Rust against Java
+        run: sh packaging/android/check.sh
+
+  # Nothing else here compiles `cfg(target_os = "android")`, so without this the
+  # release would be the first to. Built whole, because the Java, the manifest
+  # and the Gradle script are only ever tried by building them.
+  android:
+    name: android
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/android-setup
+      - name: Clippy
+        run: cargo ndk -t arm64-v8a --platform 28 clippy -p umber-app
+      - name: Build
+        run: sh packaging/android/build.sh arm64-v8a dist
 
   # --- the packages enrol the machine -----------------------------------------
   #
