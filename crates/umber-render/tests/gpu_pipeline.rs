@@ -15,7 +15,8 @@ use umber_core::{
 };
 use umber_render::{
     BakedStack, CanvasRenderer, Choice, CompositeParams, DabStyle, EffectFrame, FloatParams,
-    FloatSource, Gpu, LayerDraw, LayerEffects, PageRefusal, ProbeParams, StrokeStyle, Thumbnail,
+    FloatSource, Gpu, LayerDraw, LayerEffects, PageRefusal, ProbeParams, Screen, StrokeStyle,
+    Thumbnail,
 };
 
 const DOC: u32 = 64;
@@ -8787,6 +8788,19 @@ fn tiled_frame(
     center: Vec2,
     minify: bool,
 ) -> Vec<u8> {
+    tiled_view(gpu, canvas, layers, zoom, center, minify, true)
+}
+
+/// [`tiled_frame`], which is `export`, or the window's own composite.
+fn tiled_view(
+    gpu: &Gpu,
+    canvas: &CanvasRenderer,
+    layers: &[LayerDraw],
+    zoom: f32,
+    center: Vec2,
+    minify: bool,
+    export: bool,
+) -> Vec<u8> {
     const VIEW: u32 = 64;
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("tiled-target"),
@@ -8818,7 +8832,8 @@ fn tiled_frame(
             // Export, so what comes back is the stack alone: the checkerboard
             // the screen path lays under it would make "is anything here"
             // answerable only by knowing which square this pixel fell in.
-            export: true,
+            // `tiled_view` is what asks for the window's.
+            export,
             active_index: u32::MAX,
             // The caller's. `tiled_composite` passes false, so every tile-unpack
             // test below goes on measuring the unpack alone — one of them
@@ -9077,6 +9092,98 @@ fn a_tap_at_the_canvas_edge_clamps_rather_than_reading_the_padding() {
         "a tap past the last texel centre must clamp to it, not fade into the \
          page's margin beyond the canvas"
     );
+}
+
+/// What Settings, Performance measures is the canvas somebody paints on: the
+/// same picture without wgpu's checks, and nothing at all for the flat one. And
+/// neither reaches an export, which goes on being made while a run is up.
+///
+/// Sparse on purpose, a canvas that fills no page, and cameras over its edges:
+/// the taps that meet the clamp, an absent tile and a tile boundary are where a
+/// shader with its checks off would answer something else.
+#[test]
+fn the_screens_a_measurement_draws_are_the_screen_and_nothing_else() {
+    let h = harness_or_skip!();
+    let gpu = h.gpu;
+    let mut canvas = tiled_canvas(gpu, 3);
+    // Every texel its own, so one read from anywhere else shows.
+    let noise = |x: u32, y: u32, width: u32, height: u32, seed: u32| -> (PixelRect, Vec<u8>) {
+        let bytes = (0..width * height)
+            .flat_map(|i| {
+                let n = (i + seed).wrapping_mul(2_654_435_761);
+                [(n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8, 255]
+            })
+            .collect();
+        let rect = PixelRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        (rect, bytes)
+    };
+    for (slot, (rect, bytes)) in [
+        (0, noise(0, 0, 300, TILED_H, 1)),
+        (0, noise(600, 260, 100, 240, 2)),
+        (1, noise(200, 100, 500, 300, 3)),
+        // The mask, stored in part.
+        (2, noise(250, 0, 400, 260, 4)),
+    ] {
+        canvas.write_layer_rect(&gpu.device, &gpu.queue, slot, rect, &bytes);
+    }
+    let draws = [
+        layer(0, 1.0, BlendMode::Normal),
+        LayerDraw {
+            mask: Some(2),
+            ..layer(1, 0.7, BlendMode::Multiply)
+        },
+    ];
+    let unchecked = canvas
+        .unchecked_composite(&gpu.device, TARGET_FORMAT)
+        .expect("a canvas whose atlas is whole");
+
+    let (w, hh) = (TILED_W as f32, TILED_H as f32);
+    let looks = [
+        (0.09, Vec2::new(w * 0.5, hh * 0.5)),
+        (0.31, Vec2::new(256.0, 256.0)),
+        (1.0, Vec2::new(256.3, 255.8)),
+        (3.7, Vec2::new(w, hh)),
+        (6.0, Vec2::ZERO),
+        (1.0, Vec2::new(-4000.0, -4000.0)),
+    ];
+    let mut differ = 0;
+    for (zoom, centre) in looks {
+        let view = |canvas: &CanvasRenderer, draws: &[LayerDraw], export| {
+            tiled_view(gpu, canvas, draws, zoom, centre, true, export)
+        };
+        let shipped = view(&canvas, &draws, false);
+        let exported = view(&canvas, &draws, true);
+
+        canvas.set_screen(Screen::Unchecked(unchecked.clone()));
+        assert_eq!(view(&canvas, &draws, false), shipped, "at zoom {zoom}");
+        assert_eq!(view(&canvas, &draws, true), exported);
+        // A slice past the page table is the one index a caller supplies, so it
+        // has to come out as the checked shader answers it.
+        let past = [layer(4_000_000, 1.0, BlendMode::Normal)];
+        let got = view(&canvas, &past, false);
+        canvas.set_screen(Screen::Shipped);
+        assert_eq!(got, view(&canvas, &past, false));
+
+        canvas.set_screen(Screen::Flat);
+        let flat = view(&canvas, &draws, false);
+        assert!(
+            flat.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [0, 0, 0, 255]),
+            "a canvas was drawn"
+        );
+        assert_eq!(view(&canvas, &draws, true), exported);
+        canvas.set_screen(Screen::Shipped);
+        assert_eq!(view(&canvas, &draws, false), shipped);
+        differ += usize::from(shipped != flat);
+    }
+    assert!(differ >= 5, "there was a picture to leave out");
 }
 
 /// A **mask's** empty value is white, not zero.

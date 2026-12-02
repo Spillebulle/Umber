@@ -2567,11 +2567,19 @@ fn menu_bar(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &mut UiAct
                     ed.ui.settings_open = true;
                 }
                 ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(format!("{:.0} fps", ed.average_fps()))
-                        .size(text::TINY)
-                        .color(p.text_dim),
-                );
+                // Nothing until there is something true to say: see
+                // `perf::Rate` for what is and is not counted.
+                if let Some(rate) = ed.perf.per_second() {
+                    ui.label(
+                        egui::RichText::new(format!("{} fps", crate::perf::rate(rate)))
+                            .size(text::TINY)
+                            .color(p.text_dim),
+                    )
+                    .on_hover_text(
+                        "Frames a second, the last time Umber drew without a pause. \
+                         Time spent waiting for you is not counted.",
+                    );
+                }
                 // Android has no Ctrl+Z, and two taps in a menu is not undo to
                 // somebody painting. The keyboard does this job elsewhere.
                 if cfg!(target_os = "android") {

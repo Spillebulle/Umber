@@ -4,10 +4,12 @@ use crate::canvasdlg;
 use crate::crash;
 use crate::editor::{self, Editor, FlipRefusal, Floating, Interaction, StepGate, Tool};
 use crate::gesture;
+use crate::gpuclock::GpuClock;
 use crate::keylayout;
 use crate::loading;
 use crate::logo;
 use crate::loupe;
+use crate::perf;
 use crate::session::{DocId, DocumentState};
 use crate::shortcuts::{self, Action};
 use crate::splash::{self, Splash};
@@ -37,7 +39,7 @@ use umber_core::{
 };
 use umber_render::{
     CanvasRenderer, CompositeParams, DabStyle, EffectFrame, FloatParams, FloatSource, Gpu,
-    LayerDraw, LayerEffects, ProbeParams, Vram,
+    LayerDraw, LayerEffects, ProbeParams, Screen, Vram,
 };
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -160,6 +162,12 @@ struct Graphics {
     /// wgpu, fatally. See [`crate::swapchain`]; it is applied by
     /// [`Graphics::reconfigure_surface`] before the next acquisition.
     reconfigure_pending: bool,
+    /// Listening for the chip to finish frames, while anybody is looking at the
+    /// figures. See [`crate::gpuclock`].
+    gpu_clock: Option<GpuClock>,
+    /// The composite without wgpu's checks, for the one configuration of a
+    /// measurement that wants it and not a frame longer.
+    unchecked: Option<wgpu::RenderPipeline>,
 }
 
 impl Graphics {
@@ -324,7 +332,6 @@ pub struct UmberApp {
     gfx: Option<Graphics>,
     editor: Editor,
     modifiers: ModifiersState,
-    last_frame: Option<std::time::Instant>,
     /// Theme currently pushed into egui's style, so restyling only happens on
     /// an actual change.
     ///
@@ -560,7 +567,6 @@ impl UmberApp {
             proxy: keep,
             editor,
             modifiers: ModifiersState::default(),
-            last_frame: None,
             applied_theme: None,
             bindings: shortcuts::defaults(),
             repaint_at: None,
@@ -4685,14 +4691,27 @@ impl UmberApp {
         let Some(gfx) = self.gfx.as_mut() else { return };
         gfx.follow_window();
         if gfx.surface.is_none() {
+            self.editor.perf.stop(perf::Stop::Away);
             return;
         }
 
-        let now = std::time::Instant::now();
-        if let Some(prev) = self.last_frame {
-            self.editor.record_frame_time((now - prev).as_secs_f32());
+        // How this frame is to be drawn, which outside a measurement is always
+        // `Plan::SHIPPED`: see `perf`. What the chip has finished is handed over
+        // first, because a run closes a row on the frame that begins.
+        if let Some(clock) = &mut gfx.gpu_clock {
+            while let Some(done) = clock.finished() {
+                self.editor
+                    .perf
+                    .finished(done.serial, done.submitted, done.at);
+            }
         }
-        self.last_frame = Some(now);
+        let now = std::time::Instant::now();
+        let mut marks = perf::Marks::start(now);
+        let plan = self.editor.begin_frame(
+            now,
+            (gfx.config.width, gfx.config.height),
+            gfx.window.scale_factor() as f32,
+        );
 
         // Restyling walks the whole style struct, so only do it when the theme
         // actually changed rather than every frame.
@@ -4708,12 +4727,21 @@ impl UmberApp {
         let editor = &mut self.editor;
         let mut actions = ui::UiActions::default();
         let mut canvas_rect = egui::Rect::ZERO;
-        let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
-        let full_output = gfx.egui_ctx.run_ui(raw_input, |ui| {
-            let out = ui::draw(ui, editor);
-            actions = out.actions;
-            canvas_rect = out.canvas_rect;
-        });
+        let full_output = if plan.interface {
+            let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
+            gfx.egui_ctx.run_ui(raw_input, |ui| {
+                let out = ui::draw(ui, editor);
+                actions = out.actions;
+                canvas_rect = out.canvas_rect;
+            })
+        } else {
+            // Measuring what is left without it. The input waits for the next
+            // frame that has one, so no release is lost.
+            egui::FullOutput {
+                pixels_per_point: editor.pixels_per_point,
+                ..Default::default()
+            }
+        };
 
         let egui::FullOutput {
             platform_output,
@@ -4790,14 +4818,17 @@ impl UmberApp {
 
         // egui works in points; the canvas works in physical pixels.
         self.editor.pixels_per_point = pixels_per_point;
-        self.editor.canvas_pivot = Vec2::new(
-            canvas_rect.center().x * pixels_per_point,
-            canvas_rect.center().y * pixels_per_point,
-        );
-        self.editor.canvas_size = Vec2::new(
-            canvas_rect.width() * pixels_per_point,
-            canvas_rect.height() * pixels_per_point,
-        );
+        // With no interface there is no rectangle, and the last one stands.
+        if plan.interface {
+            self.editor.canvas_pivot = Vec2::new(
+                canvas_rect.center().x * pixels_per_point,
+                canvas_rect.center().y * pixels_per_point,
+            );
+            self.editor.canvas_size = Vec2::new(
+                canvas_rect.width() * pixels_per_point,
+                canvas_rect.height() * pixels_per_point,
+            );
+        }
 
         // A layer the Path tool made still holds whatever tiles the last layer
         // in that slot left, as every new layer does until it is wiped. The
@@ -4818,11 +4849,14 @@ impl UmberApp {
         // which it meets with `.expect("Tried to update a texture that has not
         // been allocated yet.")`. Resizing the window while a new glyph is
         // rasterised was enough.
+        marks.mark(perf::Phase::Interface, std::time::Instant::now());
         let paint_jobs = gfx.egui_ctx.tessellate(shapes, pixels_per_point);
         for (id, delta) in &textures_delta.set {
             gfx.egui_renderer
                 .update_texture(&gfx.gpu.device, &gfx.gpu.queue, *id, delta);
         }
+
+        marks.mark(perf::Phase::Tessellate, std::time::Instant::now());
 
         // Again, because a file picker opened from the interface above can have
         // cost this frame the window it started with.
@@ -4914,8 +4948,13 @@ impl UmberApp {
             // recorded, so nothing can be holding a draw against them. See
             // `submit_frame` for why the ordering matters everywhere else.
             release_finished_textures(&mut gfx.egui_renderer, &textures_delta.free);
+            self.editor.perf.skipped();
+            if self.editor.perf.running() {
+                gfx.window.request_redraw();
+            }
             return;
         };
+        marks.mark(perf::Phase::Wait, std::time::Instant::now());
         let view = surface_texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -4945,7 +4984,9 @@ impl UmberApp {
         let quiet = self.editor.interaction == Interaction::Idle
             && !self.editor.stroke.is_active()
             && self.editor.float.is_none()
-            && self.editor.touches.is_empty();
+            && self.editor.touches.is_empty()
+            // Nor while the machine is being measured, which it would be in.
+            && !self.editor.perf.running();
         crate::autosave::drive(
             &mut self.editor,
             &gfx.gpu,
@@ -5059,15 +5100,42 @@ impl UmberApp {
         // At most one job is in flight at a time, so a document with sixty
         // layers fills its list over a couple of seconds rather than in one
         // frame — which is the right trade for something nobody is waiting on.
-        thumbs::request(&mut self.editor, canvas);
+        if !plan.live {
+            thumbs::request(&mut self.editor, canvas);
+        }
         canvas.drive_thumb(&gfx.gpu.device, &mut encoder);
 
+        // What a measurement changes about the canvas, all of it: a camera of
+        // its own and a pipeline of its own, both put down again below. The
+        // pipeline is built while the run says what is coming, in a frame that
+        // is not counted.
+        if !self.editor.perf.wants_unchecked() {
+            gfx.unchecked = None;
+        } else if gfx.unchecked.is_none() {
+            gfx.unchecked = canvas.unchecked_composite(&gfx.gpu.device, gfx.config.format);
+            if gfx.unchecked.is_none() {
+                self.editor.perf.leave_out();
+            }
+        }
+        canvas.set_screen(match plan.canvas {
+            perf::Canvas::Shipped => Screen::Shipped,
+            perf::Canvas::Flat => Screen::Flat,
+            perf::Canvas::Unchecked => gfx
+                .unchecked
+                .clone()
+                .map_or(Screen::Shipped, Screen::Unchecked),
+        });
+        let camera = plan.view.camera(
+            &self.editor.camera,
+            self.editor.doc.size.as_vec2(),
+            Vec2::new(gfx.config.width as f32, gfx.config.height as f32),
+        );
         canvas.composite(
             &gfx.gpu.queue,
             &mut encoder,
             &view,
             &CompositeParams {
-                camera: &self.editor.camera,
+                camera: &camera,
                 pivot: self.editor.canvas_pivot,
                 layers: &layer_draws,
                 active_index: active_draw,
@@ -5080,6 +5148,7 @@ impl UmberApp {
                 minify: true,
             },
         );
+        canvas.set_screen(Screen::Shipped);
 
         // --- egui on top ---
         // Tessellated and uploaded above, before the surface was acquired.
@@ -5094,7 +5163,7 @@ impl UmberApp {
             &paint_jobs,
             &screen_descriptor,
         );
-        {
+        if plan.interface {
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("egui"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -5114,6 +5183,7 @@ impl UmberApp {
             gfx.egui_renderer
                 .render(&mut pass.forget_lifetime(), &paint_jobs, &screen_descriptor);
         }
+        marks.mark(perf::Phase::Record, std::time::Instant::now());
         // Submit, and only then give egui's finished textures back. The two are
         // one call because they must not be separable — see `submit_frame`.
         submit_frame(
@@ -5122,7 +5192,19 @@ impl UmberApp {
             encoder,
             &textures_delta.free,
         );
+        // Started on the frame that first has somebody looking, and put away on
+        // the first that has nobody.
+        if !self.editor.perf.listening() {
+            gfx.gpu_clock = None;
+        } else if gfx.gpu_clock.is_none() {
+            gfx.gpu_clock = GpuClock::start(&gfx.gpu.device);
+        }
+        if let Some(clock) = &mut gfx.gpu_clock {
+            clock.note(&gfx.gpu.queue, self.editor.perf.frames.next(), marks.last());
+        }
         surface_texture.present();
+        marks.mark(perf::Phase::Submit, std::time::Instant::now());
+        self.editor.perf.end(marks);
 
         // The probe's copy is only submitted now, so mapping it has to wait
         // until here. Collecting is a non-blocking poll: whatever came home
@@ -5188,6 +5270,7 @@ impl UmberApp {
         // under `ControlFlow::Wait` a list left half filled in would stay that
         // way until the user moved the mouse.
         if self.editor.interaction == Interaction::Drawing
+            || self.editor.perf.running()
             || self.editor.autosave.capturing()
             || gfx
                 .canvases
@@ -6409,6 +6492,21 @@ impl UmberApp {
     fn dispatch_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         #[cfg(target_os = "android")]
         let event = back_is_escape(event);
+        // A measurement draws a canvas that is not where the artist left it, so
+        // no press may reach one. `Perf::input` has the rule, and a press is
+        // what stops the run.
+        if self.editor.perf.input(run_hand(&event)) {
+            let Some(gfx) = self.gfx.as_mut() else { return };
+            if let WindowEvent::CursorMoved { position, .. } = event {
+                // Where the mouse is, is not a press: the next one is judged by
+                // it, and it will not be said again if the hand stays still.
+                let _ = gfx.egui_state.on_window_event(&gfx.window, &event);
+                self.editor.cursor = Vec2::new(position.x as f32, position.y as f32);
+                self.editor.last_cursor = self.editor.cursor;
+            }
+            gfx.window.request_redraw();
+            return;
+        }
         // winit reports the modifiers everywhere but here, where they arrive as
         // keys and nothing else. Said first, so that the key that follows finds
         // them held.
@@ -6506,7 +6604,9 @@ impl UmberApp {
                 self.modifiers = m.state();
                 let alt = self.modifiers.alt_key();
                 if alt != was_alt {
-                    self.set_brush_resize(alt && !ui_has_pointer);
+                    // Not over a measurement: see `Perf::input`.
+                    let measuring = self.editor.perf.running();
+                    self.set_brush_resize(alt && !ui_has_pointer && !measuring);
                 }
             }
 
@@ -7004,6 +7104,7 @@ impl ApplicationHandler<Wake> for UmberApp {
         let size = window.inner_size();
         let config = gpu.surface_config(&surface, size.width, size.height);
         surface.configure(&gpu.device, &config);
+        self.editor.perf.machine = machine(&gpu, &surface);
 
         splash.show(splash::Stage::Shaders);
         // Compiled once here; every further document clones the pipeline
@@ -7100,6 +7201,8 @@ impl ApplicationHandler<Wake> for UmberApp {
             // The surface was configured a few lines above, with the size the
             // window reported, so nothing is owed.
             reconfigure_pending: false,
+            gpu_clock: None,
+            unchecked: None,
         });
 
         // A document from the command line, which is what a file association
@@ -7197,6 +7300,7 @@ impl ApplicationHandler<Wake> for UmberApp {
         // it; the device, the layers and a floating transform stay, because
         // none of them was ever the window's.
         //
+        self.editor.perf.input(perf::Hand::Leaving);
         // Whatever the hand was doing ends here, as it does when a desktop
         // window loses the keyboard: there may be no release coming.
         self.finish_stroke();
@@ -7209,6 +7313,10 @@ impl ApplicationHandler<Wake> for UmberApp {
 
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.surface = None;
+            // Nothing is drawn until the window is back, so nothing would put
+            // this away, and it asks the chip two thousand times a second while
+            // a frame is out.
+            gfx.gpu_clock = None;
         }
         self.repaint_at = None;
     }
@@ -7218,6 +7326,105 @@ impl ApplicationHandler<Wake> for UmberApp {
         // After the event, whatever it did and wherever its arm returned: see
         // `drain_path_layers`.
         self.drain_path_layers();
+    }
+}
+
+/// What a window event is to a measurement of the machine: see [`perf::Hand`].
+fn run_hand(event: &WindowEvent) -> perf::Hand {
+    use perf::Hand;
+    use winit::event::TouchPhase;
+    match event {
+        WindowEvent::MouseInput { state, button, .. } => {
+            // A name no contact on the glass has: those count up from nothing.
+            let which = u64::MAX
+                - match button {
+                    MouseButton::Left => 0,
+                    MouseButton::Right => 1,
+                    MouseButton::Middle => 2,
+                    MouseButton::Back => 3,
+                    MouseButton::Forward => 4,
+                    MouseButton::Other(n) => 5 + u64::from(*n),
+                };
+            match state {
+                ElementState::Pressed => Hand::Down(which),
+                ElementState::Released => Hand::Up(which),
+            }
+        }
+        WindowEvent::Touch(touch) => match touch.phase {
+            TouchPhase::Started => Hand::Down(touch.id),
+            TouchPhase::Moved => Hand::Other,
+            TouchPhase::Ended | TouchPhase::Cancelled => Hand::Up(touch.id),
+        },
+        WindowEvent::KeyboardInput { event: key, .. } => key_hand(
+            key.physical_key,
+            key.state == ElementState::Pressed,
+            key.repeat,
+        ),
+        WindowEvent::CursorMoved { .. }
+        | WindowEvent::MouseWheel { .. }
+        | WindowEvent::PinchGesture { .. }
+        | WindowEvent::PanGesture { .. }
+        | WindowEvent::DoubleTapGesture { .. }
+        | WindowEvent::RotationGesture { .. }
+        | WindowEvent::TouchpadPressure { .. } => Hand::Other,
+        WindowEvent::Focused(false)
+        | WindowEvent::Occluded(true)
+        | WindowEvent::CloseRequested
+        | WindowEvent::Destroyed => Hand::Leaving,
+        _ => Hand::Not,
+    }
+}
+
+/// The keyboard's half of [`run_hand`], apart because a winit key event cannot
+/// be built outside winit.
+fn key_hand(key: PhysicalKey, pressed: bool, repeat: bool) -> perf::Hand {
+    use perf::Hand;
+    let modifier = matches!(
+        key,
+        PhysicalKey::Code(
+            KeyCode::ControlLeft
+                | KeyCode::ControlRight
+                | KeyCode::ShiftLeft
+                | KeyCode::ShiftRight
+                | KeyCode::AltLeft
+                | KeyCode::AltRight
+                | KeyCode::SuperLeft
+                | KeyCode::SuperRight
+        )
+    );
+    match (pressed, modifier) {
+        (_, true) => Hand::Not,
+        (true, false) if repeat => Hand::Again,
+        (true, false) => Hand::Key,
+        (false, false) => Hand::KeyUp,
+    }
+}
+
+/// What the Performance page says about this machine, read once.
+fn machine(gpu: &Gpu, surface: &wgpu::Surface<'_>) -> perf::Machine {
+    let info = gpu.adapter.get_info();
+    let modes = surface.get_capabilities(&gpu.adapter).present_modes;
+    // Which of the two `AutoVsync` becomes, by the rule wgpu states for it.
+    let present = if modes.contains(&wgpu::PresentMode::FifoRelaxed) {
+        wgpu::PresentMode::FifoRelaxed
+    } else {
+        wgpu::PresentMode::Fifo
+    };
+    let has = |feature| gpu.adapter.features().contains(feature);
+    perf::Machine {
+        driver: [info.driver.as_str(), info.driver_info.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+        backend: match info.device_type {
+            wgpu::DeviceType::Cpu => format!("{:?}, in software", info.backend),
+            _ => format!("{:?}", info.backend),
+        },
+        adapter: info.name,
+        present: format!("{present:?}"),
+        timestamps: has(wgpu::Features::TIMESTAMP_QUERY),
+        half_floats: has(wgpu::Features::SHADER_F16),
     }
 }
 
@@ -7883,6 +8090,70 @@ fn combined_selection_op(add: bool, subtract: bool, setting: SelectionOp) -> Sel
 
 #[cfg(test)]
 mod tests {
+
+    /// What a measurement takes for itself and what it lets through. A frame
+    /// asked for and a release must always get through: without the first
+    /// nothing is drawn again, and without the second a button is down for ever.
+    #[test]
+    fn a_measurement_takes_the_hand_and_nothing_else() {
+        use perf::Hand;
+        use winit::event::{DeviceId, Force, Touch, TouchPhase};
+        let device_id = DeviceId::dummy();
+        let mouse = |state, button| {
+            run_hand(&WindowEvent::MouseInput {
+                device_id,
+                state,
+                button,
+            })
+        };
+        let touch = |phase, id| {
+            run_hand(&WindowEvent::Touch(Touch {
+                device_id,
+                phase,
+                location: winit::dpi::PhysicalPosition::new(4.0, 5.0),
+                force: None::<Force>,
+                id,
+            }))
+        };
+        let Hand::Down(left) = mouse(ElementState::Pressed, MouseButton::Left) else {
+            panic!("a press is a press");
+        };
+        assert_eq!(
+            mouse(ElementState::Released, MouseButton::Left),
+            Hand::Up(left)
+        );
+        assert_ne!(
+            mouse(ElementState::Pressed, MouseButton::Right),
+            Hand::Down(left)
+        );
+        assert_eq!(touch(TouchPhase::Started, 8), Hand::Down(8));
+        assert_eq!(touch(TouchPhase::Moved, 8), Hand::Other);
+        assert_eq!(touch(TouchPhase::Ended, 8), Hand::Up(8));
+        assert_eq!(touch(TouchPhase::Cancelled, 8), Hand::Up(8));
+
+        let key = |code, pressed, repeat| key_hand(PhysicalKey::Code(code), pressed, repeat);
+        assert_eq!(key(KeyCode::Escape, true, false), Hand::Key);
+        assert_eq!(key(KeyCode::Escape, true, true), Hand::Again);
+        assert_eq!(key(KeyCode::Escape, false, false), Hand::KeyUp);
+        assert_eq!(key(KeyCode::AltLeft, false, false), Hand::Not);
+        assert_eq!(key(KeyCode::ShiftLeft, true, false), Hand::Not);
+
+        for leaving in [
+            WindowEvent::Focused(false),
+            WindowEvent::Occluded(true),
+            WindowEvent::CloseRequested,
+        ] {
+            assert_eq!(run_hand(&leaving), Hand::Leaving, "{leaving:?}");
+        }
+        for through in [
+            WindowEvent::RedrawRequested,
+            WindowEvent::Focused(true),
+            WindowEvent::Resized(winit::dpi::PhysicalSize::new(3, 4)),
+            WindowEvent::ModifiersChanged(ModifiersState::ALT.into()),
+        ] {
+            assert_eq!(run_hand(&through), Hand::Not, "{through:?}");
+        }
+    }
 
     /// **Review Focus 2 at the keyboard's and the menu's route: undo and redo
     /// reach the history only through `undo_command` and `redo_command`.**

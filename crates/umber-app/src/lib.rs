@@ -37,6 +37,7 @@ mod exportdlg;
 /// The one door to a file picker, on every platform.
 mod filedialog;
 mod gesture;
+mod gpuclock;
 /// One device for every test in this crate that wants one. See its own docs:
 /// the rule is per test *binary*, and this crate is a second one.
 #[cfg(test)]
@@ -73,6 +74,8 @@ mod panels;
 #[cfg(test)]
 mod paneltest;
 mod pathtool;
+mod perf;
+mod perfpage;
 mod prefs;
 mod recoverdlg;
 mod session;

@@ -105,8 +105,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use glam::UVec2;
@@ -1319,7 +1319,10 @@ enum Job {
         pixels: Vec<u8>,
     },
     /// Everything else about the document, once the capture is complete.
-    Finish(Box<Task>),
+    ///
+    /// The second half is held for as long as the writer is at it, which is all
+    /// it is for. See [`Autosave::writing`].
+    Finish(Box<Task>, Arc<()>),
     /// The capture is not coming. Drop whatever has been encoded.
     Abandon,
 }
@@ -1503,6 +1506,8 @@ pub struct Autosave {
     tx: Option<mpsc::Sender<Job>>,
     rx: Option<mpsc::Receiver<Report>>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The last document handed to the writer, while it is still there.
+    writing: Weak<()>,
 }
 
 impl std::fmt::Debug for Autosave {
@@ -1546,6 +1551,7 @@ impl Default for Autosave {
             tx: None,
             rx: None,
             waker: None,
+            writing: Weak::new(),
         }
     }
 }
@@ -1563,6 +1569,16 @@ impl Autosave {
     /// True while a document's pixels are being read off the GPU.
     pub fn capturing(&self) -> bool {
         self.flight.is_some()
+    }
+
+    /// True while the writer thread has a document to encode and write, which
+    /// is seconds of work after the capture is over.
+    ///
+    /// Asked of the job itself rather than counted, so it is right however the
+    /// writer is done with it: one job sends several reports, and one that
+    /// panics sends none.
+    pub fn writing(&self) -> bool {
+        self.writing.strong_count() > 0
     }
 
     /// The document being captured, if any.
@@ -1771,7 +1787,9 @@ impl Autosave {
             pixels,
             expiry: self.expiry,
         };
-        self.send(Job::Finish(Box::new(task)));
+        let at_it = Arc::new(());
+        self.writing = Arc::downgrade(&at_it);
+        self.send(Job::Finish(Box::new(task), at_it));
     }
 
     /// Claim this run's marker, and collect what a session that did not end
@@ -2168,7 +2186,7 @@ impl Autosave {
                 .spawn(move || {
                     let mut images = Encoded::default();
                     while let Ok(job) = task_rx.recv() {
-                        let task = match job {
+                        let (task, _at_it) = match job {
                             Job::Slice {
                                 index,
                                 mask,
@@ -2185,7 +2203,7 @@ impl Autosave {
                                 images.clear();
                                 continue;
                             }
-                            Job::Finish(task) => *task,
+                            Job::Finish(task, at_it) => (*task, at_it),
                         };
                         log::debug!(
                             "autosave writing “{}” from {} encoded slice(s), {} KB held",
@@ -3626,6 +3644,37 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&internal);
         let _ = std::fs::remove_dir_all(&sessions);
+    }
+
+    /// The machine is not measured while a document is being encoded, which
+    /// goes on for seconds after the capture is over. Android starts one as a
+    /// dialog opens.
+    #[test]
+    fn a_document_still_being_written_is_not_a_quiet_machine() {
+        let mut editor = crate::editor::Editor::default();
+        // The writer's end of the channel, held here so that it takes as long
+        // as this test likes.
+        let (tx, jobs) = mpsc::channel::<Job>();
+        let (_reports, rx) = mpsc::channel::<Report>();
+        editor.autosave.tx = Some(tx);
+        editor.autosave.rx = Some(rx);
+        assert_eq!(editor.measure_busy(), None);
+
+        let mut doc = candidate(editor.session.active_id(), "Untitled 1");
+        doc.size = UVec2::ONE;
+        editor.autosave.begin(doc);
+        editor.autosave.finish(
+            DocumentCapture {
+                size: UVec2::ONE,
+                merged: vec![200, 40, 40, 255],
+            },
+            Instant::now(),
+        );
+        assert!(!editor.autosave.capturing());
+        assert_eq!(editor.measure_busy(), Some(crate::perf::Busy::Saving));
+        // Dropped unfinished, as a writer that panics drops it.
+        drop(jobs.try_iter().collect::<Vec<_>>());
+        assert_eq!(editor.measure_busy(), None);
     }
 
     /// A capture whose writer died is dropped, not blamed on its document.

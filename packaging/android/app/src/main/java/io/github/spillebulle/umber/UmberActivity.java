@@ -3,6 +3,7 @@ package io.github.spillebulle.umber;
 import android.app.NativeActivity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -173,6 +174,17 @@ public final class UmberActivity extends NativeActivity {
 
     public String openUrl(String url) {
         return start(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+    }
+
+    public String copyText(String text) {
+        try {
+            ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+                .setPrimaryClip(ClipData.newPlainText("Umber", text));
+            return "";
+        } catch (RuntimeException e) {
+            Log.e(TAG, "could not copy", e);
+            return "Android would not let Umber copy it.";
+        }
     }
 
     public String installApk(String path) {

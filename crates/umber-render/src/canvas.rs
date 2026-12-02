@@ -2188,6 +2188,21 @@ pub struct ProbeParams<'a> {
     pub radius: f32,
 }
 
+/// What draws the window's composite.
+///
+/// Anything but [`Screen::Shipped`] exists to be measured against it, for the
+/// length of a run in Settings, Performance. It is read once a frame and never
+/// in a shader, and an export, a pick and a probe do not read it at all.
+#[derive(Clone, Debug, Default)]
+pub enum Screen {
+    #[default]
+    Shipped,
+    /// Nothing: the pass clears the window and ends.
+    Flat,
+    /// [`CanvasRenderer::unchecked_composite`].
+    Unchecked(wgpu::RenderPipeline),
+}
+
 /// Everything the composite pass needs for a frame.
 pub struct CompositeParams<'a> {
     pub camera: &'a Camera,
@@ -3516,6 +3531,8 @@ pub struct CanvasRenderer {
     /// threaded into each of them — three more places for the export to stop
     /// matching the screen. Held here, they cannot disagree.
     background: [f32; 4],
+    /// See [`Screen`].
+    screen: Screen,
     shared: Shared,
 
     layers: LayerStore,
@@ -3825,27 +3842,7 @@ impl Shared {
         // is shared; what cannot be shared is the format a pipeline is compiled
         // against, and the window's is whatever the swapchain hands us.
         let make_composite = |label: &str, format: wgpu::TextureFormat| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&composite_pl),
-                vertex: wgpu::VertexState {
-                    module: &composite_shader,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &composite_shader,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(format.into())],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+            composite_pipeline(device, &composite_pl, &composite_shader, label, format)
         };
         let composite_pipeline = make_composite("composite-pipeline", surface_format);
         let composite_offscreen_pipeline =
@@ -4597,6 +4594,7 @@ impl CanvasRenderer {
             // Transparent until the caller says otherwise, which is what the
             // canvas looked like before documents had a background at all.
             background: Background::Transparent.premultiplied(),
+            screen: Screen::Shipped,
             shared,
             layers,
             stroke,
@@ -4712,13 +4710,24 @@ impl CanvasRenderer {
     pub fn atlas_invariant(&self) -> Result<(), String> {
         use std::collections::HashMap;
         let mut owner: HashMap<u32, String> = HashMap::new();
+        // A cell past the page's own tiles is one the composite would read off
+        // the end of the texture. `unchecked_composite` leans on there being
+        // none.
+        let inside = |entry: Entry| {
+            let (x, y) = entry.cell();
+            entry.page() < self.layers.pages
+                && x < self.layers.grid.tiles.x
+                && y < self.layers.grid.tiles.y
+        };
         for slot in 0..MAX_SLOTS as u32 {
             for (tile, entry) in self.layers.backed(slot) {
-                if entry.page() >= self.layers.pages {
+                if !inside(entry) {
                     return Err(format!(
-                        "slot {slot} tile {tile:?} names page {} of {}",
+                        "slot {slot} tile {tile:?} names cell {:?} of page {}, outside {} page(s) of {}",
+                        entry.cell(),
                         entry.page(),
-                        self.layers.pages
+                        self.layers.pages,
+                        self.layers.grid.tiles
                     ));
                 }
                 if let Some(held) = owner.insert(entry.0, format!("slot {slot} tile {tile:?}")) {
@@ -4730,6 +4739,9 @@ impl CanvasRenderer {
             }
         }
         for cell in &self.layers.free {
+            if !inside(*cell) {
+                return Err(format!("free cell {:?} is outside its page", cell.cell()));
+            }
             if let Some(held) = owner.insert(cell.0, "the free list".into()) {
                 return Err(format!(
                     "{held} holds atlas cell {:?}, which is also free",
@@ -6113,6 +6125,101 @@ impl CanvasRenderer {
         self.dabs_this_frame += dabs.len() as u32;
     }
 
+    /// What draws the window from here on. [`Screen::Shipped`] is the only thing
+    /// it is outside a measurement, and an export never asks.
+    pub fn set_screen(&mut self, screen: Screen) {
+        self.screen = screen;
+    }
+
+    /// The window's composite built without wgpu's own checks, for measuring
+    /// what they cost. `None` where this renderer's storage does not stand up to
+    /// [`Self::atlas_invariant`], which the argument below rests on.
+    ///
+    /// naga writes a bounds test round every `textureLoad` and every array
+    /// index, and a counter round every loop, unless the driver says it makes
+    /// the loads safe itself. A Mali driver that does not say so pays for them
+    /// sixteen times a pixel.
+    ///
+    /// # Why leaving them out is sound
+    ///
+    /// Without them an index out of bounds is undefined behaviour, so each one
+    /// in the text of [`BLEND_PRELUDE_COMPOSITE`] has been looked at.
+    /// `the_composites_indices_are_the_audited_ones` fails when one is added or
+    /// changed, and then this has to be argued again.
+    ///
+    /// * **The page table**, `textureLoad(table, t, slot, 0)`, twice. `t` is a
+    ///   texel over [`TILE`], and every texel that reaches it has been clamped
+    ///   to `0..=doc_size - 1` in `tile_bilinear`. The table is the canvas in
+    ///   whole tiles, rounded up, so `t` is inside it. Its layers are
+    ///   [`MAX_SLOTS`] from the moment the store exists, and `composite_over`
+    ///   uses this pipeline only where every slot is under that.
+    /// * **The atlas**, `textureLoad(atlas, ..)`, twice. Only for an entry that
+    ///   is not `TILE_UNBACKED`, and the table holds nothing but that and the
+    ///   cells of pages that exist: the table is written whole when it is made,
+    ///   and [`Self::atlas_invariant`] is asked here about every entry in it.
+    ///   The offset inside the cell is `p - t * TILE` for that `p`, which is
+    ///   `0..TILE`.
+    /// * **The uniform arrays**, `v.layers[i]` and `v.extra[i]`. `i` runs to
+    ///   `layer_count`, which `composite_over` caps at [`MAX_DRAWS`], the length
+    ///   of both.
+    /// * **`pos[vi]`** has three entries and the draw has three vertices.
+    /// * **The loops** end at `layer_count` and at a count of taps that is
+    ///   clamped to four, so none needs a counter to stop it.
+    /// * **A float that is not a number** would be an undefined index. Nothing
+    ///   here can make one: the zoom and the document's size are positive, and
+    ///   naga clamps the conversion whatever the checks are set to.
+    ///
+    /// CLAUDE.md records a table load out of bounds answering zero, which is a
+    /// legal entry. That was the *mutated* shader, with the clamp above deleted
+    /// to see whether a guard would notice. The one that ships reads none.
+    pub fn unchecked_composite(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> Option<wgpu::RenderPipeline> {
+        if let Err(e) = self.atlas_invariant() {
+            log::error!("the atlas is not what it should be, so nothing unchecked reads it: {e}");
+            return None;
+        }
+        // Caught rather than left to the handler nobody asked, which ends the
+        // application: a driver may take the shader it ships with and refuse
+        // this one, and what that costs is a row of a table.
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // SAFETY: argued above, index by index.
+        let shader = unsafe {
+            device.create_shader_module_trusted(
+                wgpu::ShaderModuleDescriptor {
+                    label: Some("composite-unchecked"),
+                    source: wgpu::ShaderSource::Wgsl(BLEND_PRELUDE_COMPOSITE.into()),
+                },
+                wgpu::ShaderRuntimeChecks::unchecked(),
+            )
+        };
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("composite-unchecked-pl"),
+            bind_group_layouts: &[Some(&self.shared.composite_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = composite_pipeline(
+            device,
+            &layout,
+            &shader,
+            "composite-unchecked-pipeline",
+            format,
+        );
+        let refused = [validation, internal]
+            .map(|scope| pollster::block_on(scope.pop()))
+            .into_iter()
+            .flatten()
+            .next();
+        if let Some(e) = refused {
+            log::warn!("no composite without checks on this driver: {e}");
+            return None;
+        }
+        Some(pipeline)
+    }
+
     /// Draw the whole layer stack plus the in-progress stroke to `target`.
     pub fn composite(
         &self,
@@ -6244,10 +6351,25 @@ impl CanvasRenderer {
         // `export` means both "straight alpha, no checkerboard" and "this is
         // not the window", and the two always travel together: every offscreen
         // target Umber composites into is `OFFSCREEN_FORMAT`.
-        pass.set_pipeline(if params.export {
-            &self.shared.composite_offscreen_pipeline
-        } else {
-            &self.shared.composite_pipeline
+        pass.set_pipeline(match (&self.screen, params.export) {
+            (_, true) => &self.shared.composite_offscreen_pipeline,
+            (Screen::Shipped, false) => &self.shared.composite_pipeline,
+            // The pass has cleared the window and that is the picture.
+            (Screen::Flat, false) => return,
+            // Every draw is asked, because a slice past the table is the one
+            // index here that comes from a caller. See `unchecked_composite`.
+            (Screen::Unchecked(pipeline), false) => {
+                let held = |slot: u32| (slot as usize) < MAX_SLOTS;
+                if params
+                    .layers
+                    .iter()
+                    .all(|l| held(l.slot) && l.mask.is_none_or(held))
+                {
+                    pipeline
+                } else {
+                    &self.shared.composite_pipeline
+                }
+            }
         });
         pass.set_bind_group(0, &self.composite_bind_group, &[]);
         pass.draw(0..3, 0..1);
@@ -11234,6 +11356,38 @@ fn clear_view(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, labe
     });
 }
 
+/// The composite's pipeline, whatever its target's format and however its
+/// shader was built.
+fn composite_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    label: &str,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(format.into())],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 /// Upload an 8-bit mask — a tip or a paper tile — into a fresh texture.
 ///
 /// `limit` is [`CanvasRenderer::readback_limit`], passed because
@@ -12852,6 +13006,102 @@ mod tests {
             })
             .collect()
     }
+
+    /// What [`CanvasRenderer::unchecked_composite`] is safe *because of*, read
+    /// out of the shader's text.
+    ///
+    /// Every line that loads a texel, indexes an array, walks a loop, or works
+    /// out what any of them is handed. A failure here is not a formality: the
+    /// pipeline built without wgpu's checks reads wherever these lines say, so
+    /// go through the argument on that function again before changing the list.
+    #[test]
+    fn the_composites_indices_are_the_audited_ones() {
+        let touches = |line: &str| {
+            [
+                "textureLoad(",
+                "textureStore(",
+                "tile_atlas_texel(",
+                "tile_texel(",
+                "tile_load(",
+                "TILE",
+                "MAX_DRAWS",
+                "for (",
+                "while",
+                "loop",
+                "hi = doc_size",
+                "clamp(vec2<i32>",
+                "doc_texels = ",
+                "slot = ",
+                "ptr<",
+                " array<",
+            ]
+            .iter()
+            .any(|s| line.contains(s))
+                || line
+                    .match_indices('[')
+                    .any(|(at, _)| at > 0 && !line[..at].ends_with(' '))
+        };
+        let audited: Vec<&str> = BLEND_PRELUDE_COMPOSITE
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or("").trim())
+            .filter(|l| touches(l))
+            .collect();
+        assert_eq!(audited, AUDITED, "{audited:#?}");
+    }
+
+    const AUDITED: &[&str] = &[
+        "const TILE: i32 = 256;",
+        "const TILE_UNBACKED: u32 = 4294967295u;",
+        "const TILE_PAGE_SHIFT: u32 = 16u;",
+        "const TILE_Y_SHIFT: u32 = 8u;",
+        "const TILE_X_SHIFT: u32 = 0u;",
+        "const TILE_MINIFY_TAPS: i32 = 4;",
+        "fn tile_atlas_texel(entry: u32, p: vec2<i32>, t: vec2<i32>) -> vec2<i32> {",
+        "i32((entry >> TILE_X_SHIFT) & 255u),",
+        "i32((entry >> TILE_Y_SHIFT) & 255u),",
+        "return cell * TILE + (p - t * TILE);",
+        "fn tile_load(",
+        "let t = p / TILE;",
+        "let entry = textureLoad(table, t, slot, 0).r;",
+        "if (entry == TILE_UNBACKED) {",
+        "return textureLoad(atlas, tile_atlas_texel(entry, p, t), i32(entry >> TILE_PAGE_SHIFT), 0);",
+        "fn tile_texel(",
+        "return textureLoad(",
+        "tile_atlas_texel(entry, p, t),",
+        "i32(entry >> TILE_PAGE_SHIFT),",
+        "let hi = doc_size - vec2<i32>(1);",
+        "let lo = clamp(vec2<i32>(base), vec2<i32>(0), hi);",
+        "let up = clamp(vec2<i32>(base) + vec2<i32>(1), vec2<i32>(0), hi);",
+        "let t_lo = lo / TILE;",
+        "let t_up = up / TILE;",
+        "let entry = textureLoad(table, t_lo, slot, 0).r;",
+        "if (entry == TILE_UNBACKED) {",
+        "let c00 = tile_texel(atlas, entry, vec2<i32>(lo.x, lo.y), t_lo);",
+        "let c10 = tile_texel(atlas, entry, vec2<i32>(up.x, lo.y), t_lo);",
+        "let c01 = tile_texel(atlas, entry, vec2<i32>(lo.x, up.y), t_lo);",
+        "let c11 = tile_texel(atlas, entry, vec2<i32>(up.x, up.y), t_lo);",
+        "let c00 = tile_load(atlas, table, slot, vec2<i32>(lo.x, lo.y), empty);",
+        "let c10 = tile_load(atlas, table, slot, vec2<i32>(up.x, lo.y), empty);",
+        "let c01 = tile_load(atlas, table, slot, vec2<i32>(lo.x, up.y), empty);",
+        "let c11 = tile_load(atlas, table, slot, vec2<i32>(up.x, up.y), empty);",
+        "vec2<i32>(TILE_MINIFY_TAPS),",
+        "for (var j = 0; j < n.y; j = j + 1) {",
+        "for (var i = 0; i < n.x; i = i + 1) {",
+        "const MAX_DRAWS: u32 = 191u;",
+        "layers: array<vec4<f32>, MAX_DRAWS>,",
+        "extra: array<vec4<f32>, MAX_DRAWS>,",
+        "vec2<i32>(TILE_MINIFY_TAPS),",
+        "for (var j = 0; j < n.y; j = j + 1) {",
+        "for (var i = 0; i < n.x; i = i + 1) {",
+        "var pos = array<vec2<f32>, 3>(",
+        "return vec4<f32>(pos[vi], 0.0, 1.0);",
+        "let doc_texels = vec2<i32>(v.doc_size);",
+        "for (var i = 0u; i < v.layer_count; i = i + 1u) {",
+        "let params = v.layers[i];",
+        "let slot = i32(params.z);",
+        "let extra = v.extra[i];",
+        "let mask_slot = i32(extra.x);",
+    ];
 
     /// **Three numbers have to agree, and this is what says so.**
     ///
