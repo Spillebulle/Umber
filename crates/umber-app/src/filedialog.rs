@@ -50,6 +50,17 @@ pub fn deliver(path: &Path) -> Result<(), String> {
     }
 }
 
+/// A path as the interface shows it.
+///
+/// On Android that is the file's name alone: the path is a copy in Umber's own
+/// storage, which is nowhere the artist put anything and nowhere they can go.
+pub fn shown(path: &Path) -> String {
+    match path.file_name() {
+        Some(name) if cfg!(target_os = "android") => name.to_string_lossy().into_owned(),
+        _ => path.display().to_string(),
+    }
+}
+
 /// What a picker is asked to show for a set of extensions.
 ///
 /// Android filters on a MIME type and knows none for `.ora`, `.kra`, `.clip` or

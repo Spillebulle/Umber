@@ -48,6 +48,16 @@ use crate::tabs::FitModal as _;
 use crate::theme::{Palette, text};
 use crate::ui::UiActions;
 
+/// What the dialog says happened.
+///
+/// On Android it is ordinary for the system to end an application that is out of
+/// sight, so there it may not sound like a fault.
+const HEADING: &str = if cfg!(target_os = "android") {
+    "Umber was closed with unsaved work"
+} else {
+    "Umber did not close properly last time"
+};
+
 /// The most of the dialog the list may take before it starts scrolling.
 ///
 /// A **cap**, not a claim: the list shrinks to what is in it, because it is
@@ -290,7 +300,7 @@ fn body(
             }
             // The words Settings uses for the same control. Two spellings of
             // one command is how the two come to be read as two things.
-            if tabs::button(ui, p, "Open the folder", false) {
+            if crate::autosave::CAN_REVEAL && tabs::button(ui, p, "Open the folder", false) {
                 out.reveal = true;
             }
         });
@@ -305,7 +315,7 @@ fn heading(ui: &mut egui::Ui, p: &Palette, count: usize) {
         ui.add_space(10.0);
         ui.vertical(|ui| {
             ui.label(
-                egui::RichText::new("Umber did not close properly last time")
+                egui::RichText::new(HEADING)
                     .size(text::HEADING)
                     .color(p.text_strong)
                     .strong(),

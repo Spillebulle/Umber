@@ -204,7 +204,7 @@ const UNSIGNED_NOTE: &str = "Umber does not sign its releases. A download is fet
 /// The same paragraph on Android, where the package *does* carry a key and it is
 /// Android that compares it. What it says is the whole of what Android checks:
 /// that the update comes from whoever this copy came from.
-const APK_NOTE: &str = "An update is fetched over HTTPS from GitHub. Android installs it only if      it was signed by whoever signed this copy.";
+const APK_NOTE: &str = "An update is fetched over HTTPS from GitHub. Android installs it only if it was signed by whoever signed this copy.";
 
 /// The update half of the About dialog: a button, whatever the last check said,
 /// and the honest limit of what Umber can promise about a download.

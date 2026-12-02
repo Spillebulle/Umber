@@ -179,6 +179,8 @@ pub fn sessions_dir() -> Option<PathBuf> {
 /// is none. Never a silent blank.
 pub fn internal_dir_label() -> String {
     match internal_dir() {
+        // A path nobody can go to says nothing.
+        Some(_) if !CAN_REVEAL => "Umber's own storage".to_string(),
         Some(path) => path.display().to_string(),
         None => "unavailable: this system has no data directory".to_string(),
     }
@@ -2705,7 +2707,7 @@ fn run_task(task: Task, images: &Encoded) -> Vec<Report> {
             }
             Err(e) => reports.push(Report::Failed {
                 title: doc.title.clone(),
-                message: format!("{}: {e}", path.display()),
+                message: format!("{}: {e}", crate::filedialog::shown(path)),
             }),
         }
     }

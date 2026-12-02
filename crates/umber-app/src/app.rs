@@ -4527,7 +4527,7 @@ impl UmberApp {
             Ok(()) => {
                 log::info!("exported a print sheet to {}", path.display());
                 let mut lines = vec![
-                    path.display().to_string(),
+                    crate::filedialog::shown(&path),
                     "Print it at actual size (100%), with no fit to page, or the cuts will not line up."
                         .to_string(),
                 ];
@@ -6362,6 +6362,8 @@ impl UmberApp {
     }
 
     fn dispatch_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        #[cfg(target_os = "android")]
+        let event = back_is_escape(event);
         let Some(gfx) = self.gfx.as_mut() else { return };
 
         let response = gfx.egui_state.on_window_event(&gfx.window, &event);
@@ -7153,6 +7155,21 @@ impl ApplicationHandler<Wake> for UmberApp {
         // `drain_path_layers`.
         self.drain_path_layers();
     }
+}
+
+/// Android's Back, as the Escape it means here: it shuts the menu or the dialog
+/// in front and lets go of what is in hand. With nothing to let go of it does
+/// nothing, so a swipe from the edge of the glass cannot close a painting.
+#[cfg(target_os = "android")]
+fn back_is_escape(mut event: WindowEvent) -> WindowEvent {
+    use winit::keyboard::{Key, KeyCode, NamedKey};
+    if let WindowEvent::KeyboardInput { event: key, .. } = &mut event
+        && key.logical_key == Key::Named(NamedKey::BrowserBack)
+    {
+        key.logical_key = Key::Named(NamedKey::Escape);
+        key.physical_key = PhysicalKey::Code(KeyCode::Escape);
+    }
+    event
 }
 
 /// The one statement of the wipe `UmberApp::drain_path_layers` argues for,

@@ -219,7 +219,7 @@ fn paint_tab(
     let mut tip = format!("{} · {} × {}", tab.title, size.x, size.y);
     if let Some(path) = &tab.path {
         tip.push('\n');
-        tip.push_str(&path.display().to_string());
+        tip.push_str(&crate::filedialog::shown(path));
     }
     if tab.modified {
         tip.push_str(if tab.path.is_some() {

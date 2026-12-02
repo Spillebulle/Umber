@@ -2572,6 +2572,12 @@ fn menu_bar(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &mut UiAct
                         .size(text::TINY)
                         .color(p.text_dim),
                 );
+                // Android has no Ctrl+Z, and two taps in a menu is not undo to
+                // somebody painting. The keyboard does this job elsewhere.
+                if cfg!(target_os = "android") {
+                    ui.add_space(8.0);
+                    step_buttons(ui, p, ed, actions);
+                }
             })
             .response
             .rect;
@@ -3182,6 +3188,20 @@ pub(crate) fn step_rows(ed: &Editor) -> StepRows {
         redo: !drafting && ed.history.can_redo() && !ed.redo_gate().refuses(),
         drafting,
     }
+}
+
+/// Undo and redo as two buttons, offering what the Edit menu's rows offer. Laid
+/// out right to left, as the corner of the menu bar they sit in is.
+fn step_buttons(ui: &mut egui::Ui, p: &Palette, ed: &Editor, actions: &mut UiActions) {
+    let rows = step_rows(ed);
+    let button = |ui: &mut egui::Ui, icon, live, tip| {
+        ui.add_enabled_ui(live, |ui| {
+            widgets::tool_button(ui, p, icon, false, tip).clicked()
+        })
+        .inner
+    };
+    actions.redo |= button(ui, Icon::Redo, rows.redo, Action::Redo.label());
+    actions.undo |= button(ui, Icon::Undo, rows.undo, rows.undo_label);
 }
 
 /// What each optional group on the tool options strip costs, in points.
@@ -4389,7 +4409,7 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &mut UiA
             // with no file yet says so rather than pretending a path.
             let tab = ed.session.active_tab();
             let where_it_lives = match &tab.path {
-                Some(path) => path.display().to_string(),
+                Some(path) => crate::filedialog::shown(path),
                 None => format!("{} · not saved yet", tab.title),
             };
             (

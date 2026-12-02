@@ -2720,7 +2720,7 @@ fn import_theme(state: &mut Themes, ed: &mut Editor) {
                     lines.push(format!(
                         "{}: {skipped} line(s) could not be read, so those colours \
                          came from the theme it names as its base.",
-                        path.display()
+                        crate::filedialog::shown(path)
                     ));
                 }
                 added = Some(id);
@@ -2731,7 +2731,7 @@ fn import_theme(state: &mut Themes, ed: &mut Editor) {
                 // that filled part way through a batch would otherwise repeat
                 // one identical sentence with nothing to say which file it was
                 // about.
-                lines.push(format!("{}: {e}", path.display()));
+                lines.push(format!("{}: {e}", crate::filedialog::shown(path)));
             }
         }
     }
@@ -3557,7 +3557,7 @@ fn import_keymap(over: &[shortcuts::Binding], ed: &mut Editor) -> Option<Vec<sho
         Err(e) => {
             ed.notice = Some(Notice {
                 title: "Could not import the shortcuts".to_owned(),
-                lines: vec![format!("{}: {e}", path.display())],
+                lines: vec![format!("{}: {e}", crate::filedialog::shown(&path))],
             });
             return None;
         }
@@ -3567,7 +3567,7 @@ fn import_keymap(over: &[shortcuts::Binding], ed: &mut Editor) -> Option<Vec<sho
             title: "Could not import the shortcuts".to_owned(),
             lines: vec![format!(
                 "{} names no command Umber knows, so it is not a keymap.",
-                path.display()
+                crate::filedialog::shown(&path)
             )],
         });
         return None;
