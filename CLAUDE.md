@@ -3905,6 +3905,40 @@ cursor pinned — without that correction the canvas slides away as you zoom.
   nothing says so in `extra.w` and is not tapped. It is still a draw: a clipped
   run may answer to it and a stroke may be going onto it.
 
+#### The kept picture
+
+The window does not composite the layers. It draws a flattened picture of the
+document, kept at the document's own size, which is recomposited only where
+something changed and somebody can see it. On the Lenovo Tab M11 the composite
+costs about 130 ns a canvas pixel for one empty layer, at any zoom, and was the
+whole of 6 frames a second. `picture.rs` is the model (`Marks`, in 64-pixel
+cells, no GPU), `composite.wgsl`'s `fs_picture` draws it and `picture.wgsl`
+shows it.
+
+- **A method that changes what the composite would draw has to say so in
+  `Marks`.** `touch_slot` spoils the whole page and `touch_slot_in` marks
+  rectangles; `draw_dabs` marks each dab and `clear_stroke` gives those cells
+  back. What the caller hands in (the layers, the background, the wet stroke's
+  style) is compared each frame instead. Forget one and a piece of the page goes
+  on showing what was there before.
+  `the_kept_picture_is_the_document_whatever_is_done_to_it` does every operation
+  in turn and compares with a picture drawn from nothing, to the byte. **Add a
+  step to it with any new way of writing a layer.**
+- **The two ways of drawing look the same, so a test that means the picture has
+  to ask `ScreenDraw::from_picture`.** Leaving the picture out altogether left
+  every one of them green.
+- **`composite.wgsl` is still the only blend maths.** `fs` and `fs_picture` are
+  two entries to one `stack`, and a pipeline constant leaves the blend modes and
+  masks out where nothing uses them.
+- **The layers are drawn directly** past `MAX_PIXELS` (24 million, 96 MB), where
+  the device refuses the memory, and while everything changes on every frame and
+  there is far more of it than window (an opacity drag seen from far out). An
+  export, both picks, the probe and the autosave preview always use the layers.
+- **Below 100% it takes four taps**, which down to half size is what `tile_box`
+  does to a layer. Further out they come from smaller copies, so the picture is
+  softer there than sixteen taps were and never jumps between copies.
+- Only the document in front keeps one.
+
 ### Measuring a device
 
 `umber-app::perf` is the model (fixed ring, phases, the run's state machine; no
@@ -3927,14 +3961,9 @@ Settings, Performance. `docs/perf/tablet-plan.md` is what it was built for.
   lock `Queue::submit` needs, so it would slow the loop it is timing. Callbacks
   are put back in submission order, because a frame's cost is read from when the
   one before it ended.
-- **The composite without wgpu's checks is unsafe and rests on an audit.**
-  `CanvasRenderer::unchecked_composite` is built only for a run and dropped after
-  it. The argument is beside it. `the_composites_indices_are_the_audited_ones`
-  pins every indexing line of the shader: when it fails, re-read the argument
-  before updating the list. `atlas_invariant` checks that every cell lies inside
-  its page, which the argument leans on.
 - **`Screen` is not read by an export, a pick or a probe.** Only the window can be
-  drawn flat or unchecked.
+  drawn flat, from the layers, or from a picture made again for every frame. The
+  last two are what say whether the kept picture is worth having on a device.
 - **`Autosave::writing` is true while the writer has a document**, which is
   seconds after `capturing` goes false. It asks whether the job is still alive
   rather than counting, so a writer that panics clears it too.
