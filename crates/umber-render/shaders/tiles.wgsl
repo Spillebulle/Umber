@@ -269,6 +269,9 @@ fn tile_box(
     let down = vec2<f32>(-spread.y, spread.x);
     var sum = vec4<f32>(0.0);
     for (var j = 0; j < n; j = j + 1) {
+        // The step down the screen is the same for the whole row, so it is taken
+        // once here and a tap costs what it did before the view could turn.
+        let row = doc + down * (f32(j) / f32(n - 1) - 0.5);
         for (var i = 0; i < n; i = i + 1) {
             // End to end, not at stratum centres. Centres leave the outermost
             // taps `spread/(2n)` short of the footprint's own edge, so the
@@ -284,9 +287,9 @@ fn tile_box(
             // tiles exactly: at `spread = 3` the four taps sit one texel apart
             // and cover four texels with uniform weight. That is why the same
             // test reads a mean of exactly 64, which is 255/4.
-            let at = vec2<f32>(f32(i), f32(j)) / f32(n - 1) - vec2<f32>(0.5);
+            let at = f32(i) / f32(n - 1) - 0.5;
             sum = sum + tile_bilinear(
-                atlas, table, slot, doc + across * at.x + down * at.y, doc_size, empty
+                atlas, table, slot, row + across * at, doc_size, empty
             );
         }
     }

@@ -171,12 +171,13 @@ fn scratch_box(tex: texture_2d<f32>, uv: vec2<f32>, spread: vec3<f32>) -> vec4<f
     let down = vec2<f32>(-spread.y, spread.x) / v.doc_size;
     var sum = vec4<f32>(0.0);
     for (var j = 0; j < n; j = j + 1) {
+        let row = uv + down * (f32(j) / f32(n - 1) - 0.5);
         for (var i = 0; i < n; i = i + 1) {
             // End to end, exactly as `tile_box` does it and for the reason
             // stated there. These two have to agree tap for tap or the wet
             // stroke is filtered differently from the layer beneath it.
-            let at = vec2<f32>(f32(i), f32(j)) / f32(n - 1) - vec2<f32>(0.5);
-            sum = sum + textureSampleLevel(tex, samp, uv + across * at.x + down * at.y, 0.0);
+            let at = f32(i) / f32(n - 1) - 0.5;
+            sum = sum + textureSampleLevel(tex, samp, row + across * at, 0.0);
         }
     }
     return sum / f32(n * n);
