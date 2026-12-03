@@ -2642,19 +2642,7 @@ fn menu_bar(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &mut UiAct
                     ed.ui.settings_open = true;
                 }
                 ui.add_space(8.0);
-                // Nothing until there is something true to say: see
-                // `perf::Rate` for what is and is not counted.
-                if let Some(rate) = ed.perf.per_second() {
-                    ui.label(
-                        egui::RichText::new(format!("{} fps", crate::perf::rate(rate)))
-                            .size(text::TINY)
-                            .color(p.text_dim),
-                    )
-                    .on_hover_text(
-                        "Frames a second, the last time Umber drew without a pause. \
-                         Time spent waiting for you is not counted.",
-                    );
-                }
+                fps_readout(ui, p, ed.perf.per_second());
                 // Android has no Ctrl+Z, and two taps in a menu is not undo to
                 // somebody painting. The keyboard does this job elsewhere.
                 if cfg!(target_os = "android") {
@@ -2691,6 +2679,42 @@ fn menu_bar(ui: &mut egui::Ui, p: &Palette, ed: &mut Editor, actions: &mut UiAct
             );
         }
     });
+}
+
+/// The frame rate, in a space that is the same size whatever the figure is.
+///
+/// What is beside it would otherwise move as the figure gains a digit, and on
+/// Android that is Undo, under a finger reaching for it.
+fn fps_readout(ui: &mut egui::Ui, p: &Palette, rate: Option<f32>) {
+    let font = FontId::proportional(text::TINY);
+    let width = |s: String| {
+        ui.painter()
+            .layout_no_wrap(s, font.clone(), p.text_dim)
+            .size()
+            .x
+    };
+    // The digits are not all one width, so the widest three of them.
+    let widest = (0..10)
+        .map(|d| width(format!("{d}{d}{d} fps")))
+        .fold(0.0, f32::max)
+        .ceil();
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(widest, ui.text_style_height(&egui::TextStyle::Body)),
+        Sense::hover(),
+    );
+    // Nothing until there is something true to say: see `perf::Rate` for what is
+    // and is not counted.
+    let Some(rate) = rate else { return };
+    ui.painter().text(
+        rect.right_center(),
+        Align2::RIGHT_CENTER,
+        format!("{} fps", crate::perf::rate(rate.min(999.0))),
+        font,
+        p.text_dim,
+    );
+    response.on_hover_text(
+        "Frames a second, the last time Umber drew without a pause.          Time spent waiting for you is not counted.",
+    );
 }
 
 /// The File menu's rows.
@@ -5958,6 +5982,37 @@ mod tests {
             }
         }
         drawn
+    }
+
+    #[test]
+    fn nothing_in_the_menu_bar_moves_with_the_frame_rate() {
+        // What follows the readout in a strip laid out from the right, which is
+        // Undo on Android and the title's band everywhere.
+        let beside = |rate: Option<f32>| {
+            let (ctx, p) = menu_context();
+            let (mut left, mut drawn) = (0.0, Vec::new());
+            for _ in 0..2 {
+                drawn.clear();
+                let output = ctx.run_ui(menu_input(Vec::new()), |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        super::fps_readout(ui, &p, rate);
+                        left = ui.cursor().max.x;
+                    });
+                });
+                for clipped in &output.shapes {
+                    strings_in(&clipped.shape, &mut drawn);
+                }
+            }
+            (left, drawn)
+        };
+        let (still, nothing) = beside(None);
+        assert!(nothing.is_empty());
+        for rate in [3.4, 9.9, 11.0, 60.0, 99.6, 100.0, 144.0, 888.0, 4000.0] {
+            let (left, drawn) = beside(Some(rate));
+            assert_eq!(left, still, "{rate} moved what is beside it");
+            assert_eq!(drawn.len(), 1, "{rate}");
+            assert!(drawn[0].rect.left() >= left, "{rate} is drawn over it");
+        }
     }
 
     /// Press and release on the row carrying `label`, and report what the menu
