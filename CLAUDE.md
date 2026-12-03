@@ -4829,6 +4829,9 @@ design shows a whole row of them.
   would only agree with itself, which is exactly the shape all five previous
   repairs had. Demonstrated by mutation — take the line out and it fails with a
   gap of 0.
+- **Where a click landed is `Response::interact_pointer_pos`, never `hover_pos`.**
+  A finger lifting is the click and `PointerGone` in one frame, so there is no
+  hover position left. The tabs asked for one and no finger could close them.
 - **A widget revealed on hover must not be what decides the hover.** egui stops
   its hover search at the topmost *interactive* widget, so a `Sense::hover()`
   row reads as not-hovered the moment the pointer is over a button inside it —

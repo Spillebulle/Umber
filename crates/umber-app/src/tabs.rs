@@ -126,6 +126,7 @@ fn paint_tab(
     index: usize,
     response: &egui::Response,
     closable: bool,
+    touch: bool,
     actions: &mut TabActions,
 ) {
     let Some(tab) = ed.session.tabs().get(index) else {
@@ -188,11 +189,22 @@ fn paint_tab(
         pos2(rect.right() - TAB_PAD - MARK * 0.5, rect.center().y),
         vec2(MARK, MARK),
     );
+    // The whole end of the tab, because the mark alone is smaller than a finger.
+    let end = Rect::from_min_max(pos2(mark.left() - 4.0, rect.top()), rect.max);
+    // A finger has no hover to turn the dot into the mark, so there the tab in
+    // front always wears it. No other tab can be closed there: tapping the end of
+    // one to choose it would close it, with nothing having said so.
+    let standing = touch && is_active;
+    let closable = closable && (standing || !touch);
+    // A click is asked where it landed and not where the pointer is. A finger
+    // lifting is the click and the pointer going away in one frame, so there is
+    // no hover position left, and every press on the mark chose the tab.
     let over_mark = response
-        .hover_pos()
-        .is_some_and(|pos| mark.expand(2.0).contains(pos));
+        .interact_pointer_pos()
+        .or(response.hover_pos())
+        .is_some_and(|pos| end.contains(pos));
 
-    if response.hovered() && closable {
+    if closable && (response.hovered() || standing) {
         if over_mark {
             painter.circle_filled(mark.center(), MARK * 0.5, p.control_hover);
         }
@@ -233,6 +245,11 @@ fn paint_tab(
 
 /// Draw the strip. Panels are laid out by the caller; this fills one.
 pub fn strip(ui: &mut egui::Ui, p: &Palette, ed: &Editor) -> TabActions {
+    strip_for(ui, p, ed, cfg!(target_os = "android"))
+}
+
+/// [`strip`], for a device whose pointer is a finger or for one with a mouse.
+fn strip_for(ui: &mut egui::Ui, p: &Palette, ed: &Editor, touch: bool) -> TabActions {
     let mut actions = TabActions::default();
 
     let full = ui.max_rect();
@@ -297,13 +314,33 @@ pub fn strip(ui: &mut egui::Ui, p: &Palette, ed: &Editor) -> TabActions {
 
     for (index, rect, response) in &placed {
         if *index != active {
-            paint_tab(ui, p, ed, *rect, *index, response, closable, &mut actions);
+            paint_tab(
+                ui,
+                p,
+                ed,
+                *rect,
+                *index,
+                response,
+                closable,
+                touch,
+                &mut actions,
+            );
         }
     }
     ui.painter().rect_filled(border, 0.0, p.border);
     for (index, rect, response) in &placed {
         if *index == active {
-            paint_tab(ui, p, ed, *rect, *index, response, closable, &mut actions);
+            paint_tab(
+                ui,
+                p,
+                ed,
+                *rect,
+                *index,
+                response,
+                closable,
+                touch,
+                &mut actions,
+            );
         }
     }
 
@@ -933,6 +970,74 @@ pub(crate) fn button(ui: &mut egui::Ui, p: &Palette, label: &str, strong: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One tap or click on the end of a tab of two, the second in front.
+    ///
+    /// A finger arrives as egui-winit sends it: nothing before the press, and the
+    /// pointer gone in the same frame as the release.
+    fn press_the_end_of(tab: usize, finger: bool) -> TabActions {
+        let ctx = egui::Context::default();
+        let p = Palette::of(crate::theme::ThemeKind::Graphite);
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx, &p);
+        let mut ed = Editor::default();
+        ed.new_document();
+        assert_eq!((ed.session.len(), ed.session.active_index()), (2, 1));
+
+        let size = vec2(800.0, metrics::TAB + 6.0);
+        let pass = |events: Vec<egui::Event>| {
+            let (mut actions, mut ends) = (TabActions::default(), Vec::new());
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    actions = strip_for(ui, &p, &ed, finger);
+                    for index in 0..2 {
+                        let id = ui.id().with(("doc-tab", index));
+                        ends.extend(ui.ctx().read_response(id).map(|r| r.rect.right_center()));
+                    }
+                },
+            );
+            (actions, ends)
+        };
+        pass(Vec::new());
+        let at = pass(Vec::new()).1[tab] - vec2(TAB_PAD + MARK * 0.5, 0.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        if !finger {
+            pass(vec![egui::Event::PointerMoved(at)]);
+        }
+        pass(vec![egui::Event::PointerMoved(at), button(true)]);
+        let mut last = vec![button(false)];
+        if finger {
+            last.push(egui::Event::PointerGone);
+        }
+        pass(last).0
+    }
+
+    #[test]
+    fn a_finger_closes_the_tab_in_front_and_only_chooses_another() {
+        let front = press_the_end_of(1, true);
+        assert_eq!((front.close, front.pick), (Some(1), None));
+        // It wears no mark, so a tap there can only mean the tab.
+        let behind = press_the_end_of(0, true);
+        assert_eq!((behind.close, behind.pick), (None, Some(0)));
+    }
+
+    #[test]
+    fn a_mouse_closes_whichever_tab_it_is_over() {
+        for tab in 0..2 {
+            let asked = press_the_end_of(tab, false);
+            assert_eq!((asked.close, asked.pick), (Some(tab), None));
+        }
+    }
 
     /// A modal of `content` points of rows in a window `window` tall, and
     /// the rectangle it came out at.
