@@ -351,7 +351,7 @@ impl Page for Installer {
                     controls::note(
                         ui,
                         &p,
-                        "Umber will be installed for everyone on this machine,                          so Windows will ask for permission once.",
+                        "Umber will be installed for everyone on this machine, so Windows will ask for permission once.",
                     );
                 }
                 step => {

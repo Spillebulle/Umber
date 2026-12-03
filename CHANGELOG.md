@@ -48,6 +48,7 @@ The canvas is many times faster, and you can turn it.
   stays a curve.
 - **Undo and Redo stay put** when the frame rate beside them gains a digit, and
   the frame rate no longer counts the time Umber spends waiting for you.
+- **The Windows installer no longer has a gap in the middle of its sentence.**
 
 ## 0.1.14
 
