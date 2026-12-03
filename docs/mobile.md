@@ -113,9 +113,13 @@ menus, saving, opening, exporting, the on-screen keyboard, going to the
 background and back, being ended there and recovering, and an update from one
 version to the next through Android's own installer.
 
-**Not tried: any real device.** So nothing is known about a real pen, about
-pressure, about pinching, about how fast it is on a mobile GPU, or about a phone
-sized screen.
+Tried on one real device, a Lenovo Tab M11 (Mali-G52, 1920 by 1200, 90 Hz), by the
+artist: installing it, painting with the pen, several documents, and speed. It
+holds 90 frames a second on a new canvas and about 45 on a 5000 square one.
+`perf/tablet-plan.md` has the figures.
+
+**Not tried:** any other device or chip, a phone sized screen, and whether the
+pen's pressure arrives as it should, which nobody has reported on either way.
 
 Known limits, all of them winit's:
 
@@ -1027,6 +1031,9 @@ install today; the Play listing is a project.
 
 Stated plainly, because this project's rule is that shipping a binary nobody has
 run is refused, and everything below would be exactly that.
+
+*This table is from before the Android version was built. Section 0.6 is what has
+been tried since.*
 
 **Nobody working on Umber has an Android tablet, an iPad, an Apple Pencil, a
 Mac, or a stylus of any kind.** `umber-app/src/inputlog.rs` exists as a whole

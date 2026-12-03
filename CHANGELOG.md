@@ -12,6 +12,43 @@ version here must match `workspace.package.version` in `Cargo.toml`; the test
 `the_changelog_describes_this_version` fails the build if it does not, so a
 release cannot be cut without notes.
 
+## 0.1.15
+
+The canvas is many times faster, and you can turn it.
+
+### Added
+
+- **You can turn the canvas.** On a touch screen, twist with the same two fingers
+  you pinch with. With a mouse or pen, hold `Shift` and `Space` and drag. `4` and
+  `6` turn it by 15 degrees and `5` puts it upright. It settles at upright and at
+  each quarter turn. Only the view turns: your picture, exports and saved files
+  do not change.
+- **The status bar shows the angle**, and a click or tap on it goes back to
+  upright.
+- **Settings has a Performance page.** "Measure this device" draws your document
+  eight ways, leaving out one part at a time, and shows what is slow in one small
+  table. It takes about 20 seconds, longer on a slow device.
+
+### Faster
+
+- **The canvas is drawn many times faster.** Umber keeps a finished picture of your
+  document and redraws only what you change. A Lenovo Tab M11 went from 6 to 90
+  frames a second on a new canvas. It works the same way on a desktop.
+- **On Android the mark follows the pen more closely** in fast strokes.
+
+### Fixed
+
+- **Blenders pick up the right colour.** They read the canvas in the wrong place
+  whenever the view was not at 100% in the middle of the page.
+- **The preview inside an autosaved file is the whole picture.** It could be a
+  picture of the window. The layers were always right.
+- **The cross on a tab works on Android.** The tab in front always shows one, so
+  bring a tab to the front to close it.
+- **Fast strokes on Android keep every point the pen reported**, so a quick curve
+  stays a curve.
+- **Undo and Redo stay put** when the frame rate beside them gains a digit, and
+  the frame rate no longer counts the time Umber spends waiting for you.
+
 ## 0.1.14
 
 Umber runs on Android tablets.

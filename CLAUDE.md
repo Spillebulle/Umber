@@ -5783,8 +5783,9 @@ adding to it:
 ## Platform support
 
 Desktop (Windows/macOS/Linux) works. Android is built and released as an
-`.apk`, and `docs/mobile.md` section 0 is how. **It has been run in an emulator
-and never on a device**, so claim nothing about pens, pressure or speed there.
+`.apk`, and `docs/mobile.md` section 0 is how. **It has been run on one
+device**, the artist's Lenovo Tab M11 with a pen, and in an emulator. Nobody has
+reported on pressure, so claim nothing about it, or about any other device.
 iOS has no build scaffolding; do not claim it works.
 
 - Device limits are `downlevel_defaults`, so a desktop build cannot start
