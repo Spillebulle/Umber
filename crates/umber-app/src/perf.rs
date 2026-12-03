@@ -586,6 +586,9 @@ pub struct Perf {
     rate: Rate,
     /// The start and the present of the last frame drawn.
     last: Option<(Instant, Instant)>,
+    /// Since when the frame about to begin has been wanted, where it was held
+    /// back for the display. See [`Perf::wanted`].
+    wanted: Option<Instant>,
     /// When the chip finished the last frame it told us about.
     gpu_free: Option<Instant>,
     /// Somebody is looking at the figures, so the chip is worth listening to.
@@ -712,17 +715,26 @@ impl Perf {
         }
     }
 
+    /// The next frame was asked for at `since` and held back since then. The time
+    /// it was held belongs to the frame and is not Umber asleep, or a tablet
+    /// drawing on every tick of its display would have no rate at all.
+    #[cfg(any(target_os = "android", test))]
+    pub fn wanted(&mut self, since: Instant) {
+        self.wanted = Some(since);
+    }
+
     /// A frame is about to be drawn. Answers how.
     pub fn begin(&mut self, now: Instant, ground: Ground) -> Plan {
         // Said again by the page, every frame it is drawn.
         self.watched = false;
         self.ground = Some(ground);
 
+        let wanted = self.wanted.take().unwrap_or(now);
         let before = self.last.take();
         if let Some((started, shown)) = before
             && !self.running()
         {
-            let gap = now.saturating_duration_since(shown);
+            let gap = wanted.saturating_duration_since(shown);
             if straight_after(gap, shown.saturating_duration_since(started)) {
                 self.rate
                     .straight_on(now.saturating_duration_since(started));
@@ -1147,6 +1159,20 @@ pub(crate) mod tests {
             let gpu = perf.frames.get_mut(serial).unwrap().gpu.unwrap();
             assert!((gpu - 100.0).abs() < 0.1, "frame {serial} read {gpu}");
         }
+    }
+
+    #[test]
+    fn a_frame_held_for_the_display_still_has_a_rate() {
+        let mut perf = Perf::default();
+        let mut frames = Loop::new();
+        for _ in 0..200 {
+            frames.frame(&mut perf, GROUND);
+            // Wanted at once, and held until the 20 ms the display takes are up.
+            perf.wanted(frames.now);
+            frames.now = at(frames.now, 10.0);
+        }
+        let shown = perf.per_second().expect("a rate");
+        assert!((shown - 50.0).abs() < 1.0, "{shown}");
     }
 
     /// The figure that started this: 3 to 5 frames a second, which a tap every

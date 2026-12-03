@@ -146,6 +146,8 @@ android_logger = "0.15"
 # `android-activity` already builds, so this is no second copy. See
 # `src/android.rs`.
 jni = "0.22"
+# The display's tick, for `src/pace.rs`. The one `android-activity` builds.
+ndk-sys = "0.6"
 
 [dev-dependencies]
 # `examples/docs-images.rs` alone.

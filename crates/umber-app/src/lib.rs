@@ -67,6 +67,9 @@ pub mod loupe;
 /// Lucide's path data, flattened into polylines. See [`icons`].
 mod lucide;
 mod marksdlg;
+/// When a frame is drawn on Android.
+#[cfg(any(target_os = "android", test))]
+mod pace;
 mod palettelib;
 mod panels;
 /// Reading back what a panel drew. See its own docs: the walk was written

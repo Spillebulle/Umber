@@ -3015,6 +3015,7 @@ dependencies = [
  "jni",
  "libc",
  "log",
+ "ndk-sys",
  "png",
  "pollster 1.0.1",
  "rfd",

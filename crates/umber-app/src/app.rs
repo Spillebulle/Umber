@@ -169,6 +169,9 @@ struct Graphics {
     /// Listening for the chip to finish frames, while anybody is looking at the
     /// figures. See [`crate::gpuclock`].
     gpu_clock: Option<GpuClock>,
+    /// When a frame may be drawn. See [`crate::pace`].
+    #[cfg(target_os = "android")]
+    pacer: crate::pace::Pacer,
 }
 
 impl Graphics {
@@ -5203,6 +5206,8 @@ impl UmberApp {
         if let Some(clock) = &mut gfx.gpu_clock {
             clock.note(&gfx.gpu.queue, self.editor.perf.frames.next(), marks.last());
         }
+        #[cfg(target_os = "android")]
+        gfx.pacer.submitted(&gfx.gpu.queue);
         surface_texture.present();
         marks.mark(perf::Phase::Submit, std::time::Instant::now());
         self.editor.perf.end(marks);
@@ -7023,7 +7028,17 @@ impl UmberApp {
                 }
             }
 
-            WindowEvent::RedrawRequested => self.render(),
+            WindowEvent::RedrawRequested => {
+                #[cfg(target_os = "android")]
+                if let Some(gfx) = &self.gfx {
+                    // Asked for again on the display's next tick.
+                    let Some(since) = gfx.pacer.frame(&gfx.gpu.device) else {
+                        return;
+                    };
+                    self.editor.perf.wanted(since);
+                }
+                self.render();
+            }
 
             _ => {}
         }
@@ -7134,9 +7149,20 @@ impl ApplicationHandler<Wake> for UmberApp {
         splash.show(splash::Stage::Surface);
 
         let size = window.inner_size();
-        let config = gpu.surface_config(&surface, size.width, size.height);
+        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+        let mut config = gpu.surface_config(&surface, size.width, size.height);
+        // A late frame then replaces the one queued before it. Only where
+        // something else keeps the frames to the display's rate: see `pace`.
+        #[cfg(target_os = "android")]
+        if surface
+            .get_capabilities(&gpu.adapter)
+            .present_modes
+            .contains(&wgpu::PresentMode::Mailbox)
+        {
+            config.present_mode = wgpu::PresentMode::Mailbox;
+        }
         surface.configure(&gpu.device, &config);
-        self.editor.perf.machine = machine(&gpu, &surface);
+        self.editor.perf.machine = machine(&gpu, &surface, config.present_mode);
 
         splash.show(splash::Stage::Shaders);
         // Compiled once here; every further document clones the pipeline
@@ -7220,6 +7246,8 @@ impl ApplicationHandler<Wake> for UmberApp {
         canvases.insert(self.editor.session.active_id(), canvas);
 
         self.gfx = Some(Graphics {
+            #[cfg(target_os = "android")]
+            pacer: crate::pace::Pacer::start(window.clone()),
             window,
             surface: Some(surface),
             #[cfg(target_os = "android")]
@@ -7432,11 +7460,13 @@ fn key_hand(key: PhysicalKey, pressed: bool, repeat: bool) -> perf::Hand {
 }
 
 /// What the Performance page says about this machine, read once.
-fn machine(gpu: &Gpu, surface: &wgpu::Surface<'_>) -> perf::Machine {
+fn machine(gpu: &Gpu, surface: &wgpu::Surface<'_>, asked: wgpu::PresentMode) -> perf::Machine {
     let info = gpu.adapter.get_info();
     let modes = surface.get_capabilities(&gpu.adapter).present_modes;
     // Which of the two `AutoVsync` becomes, by the rule wgpu states for it.
-    let present = if modes.contains(&wgpu::PresentMode::FifoRelaxed) {
+    let present = if asked != wgpu::PresentMode::AutoVsync {
+        asked
+    } else if modes.contains(&wgpu::PresentMode::FifoRelaxed) {
         wgpu::PresentMode::FifoRelaxed
     } else {
         wgpu::PresentMode::Fifo

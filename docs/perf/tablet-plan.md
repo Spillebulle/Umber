@@ -62,8 +62,9 @@ two frames a second for an unsafe shader. That was taken out again.
 
 So steps 6 and 9 were done together and before 5: a flattened picture of the
 document with smaller copies, recomposited only where it changed. CLAUDE.md has
-its rules under "The kept picture". **It has not been measured on the tablet
-yet.** What to look for in the new table:
+its rules under "The kept picture". The tablet then held 90 frames a second on the
+default canvas and about 45 on a 5000 square one, by the artist's reading of the
+menu bar. There is no new table yet. What to look for in one:
 
 - "As it is" against "Without the canvas": what showing the picture costs.
 - "All layers drawn again": what making the whole of it costs, which is what an
@@ -74,4 +75,20 @@ yet.** What to look for in the new table:
   way to limit a pass to a region. If painting is slow where the table is fast,
   that is where to look.
 
-Steps 7 and 8 are still to do.
+## The mark behind the pen
+
+With the speed there, the dot under the pen was seen to trail it in fast strokes.
+The dot is the last position Umber was given, unfiltered, so all of that is delay.
+Two parts were ours: the pen was read before the wait for a buffer, and frames
+drawn faster than the display takes them stood in a queue. `pace.rs` is the answer
+to both and `CLAUDE.md` has its rule.
+
+Nobody has measured the delay itself. In the emulator, dragging a stroke at 60 Hz,
+a frame went from 32 to 43 ms to 18 to 28 ms, and from finished to shown from 9 to
+15 ms to 6 to 8 ms. The emulator never filled its queue, so the tablet may gain
+something different. What is left after this belongs to the digitiser, Android's
+compositor and the panel. Prediction would hide some of it, and
+`tablet-prior-art.md` section 7 says what it costs.
+
+One frame in flight and thumbnails only when quiet (step 7), and step 8, are still
+to do.

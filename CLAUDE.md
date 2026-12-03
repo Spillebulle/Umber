@@ -3905,6 +3905,15 @@ cursor pinned — without that correction the canvas slides away as you zoom.
   nothing says so in `extra.w` and is not tapped. It is still a draw: a clipped
   run may answer to it and a stroke may be going onto it.
 
+- **On Android a frame waits for the display's tick, in `pace.rs`, and never for
+  a buffer.** A wait inside `get_current_texture` comes after the pen was read, so
+  the frame is as old as the wait, and the queue stays full behind it. So
+  `RedrawRequested` is refused until a tick, the loop goes on reading the pen
+  meanwhile, and the chip is given two frames at most. `Mailbox` is asked for
+  there and only there: without the tick it would draw as fast as it could. The
+  tick has a thread of its own because `android-activity` logs an error for every
+  callback on the main looper.
+
 #### The kept picture
 
 The window does not composite the layers. It draws a flattened picture of the
@@ -3954,7 +3963,8 @@ Settings, Performance. `docs/perf/tablet-plan.md` is what it was built for.
   where the artist left it, so a press may not reach one. The press or key that
   ends a run is swallowed to its release, repeats included. `RedrawRequested` and
   a release the run does not own always get through.
-- **The fps readout counts only back-to-back frames.** `straight_after` allows a
+- **The fps readout counts only back-to-back frames**, and `Perf::wanted` is what
+  says a frame held for the display was wanted all along. `straight_after` allows a
   millisecond, or a tenth of the frame before. At four, a fast machine under a
   125 Hz mouse read as 125 fps.
 - **`GpuClock` polls with `PollType::Poll`, never `Wait`.** A wait holds the fence
