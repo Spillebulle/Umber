@@ -372,7 +372,7 @@ pub fn detect(probe: &Probe<'_>) -> InstallKind {
     }
 
     // No architecture Umber publishes for means no asset to offer, whatever
-    // else is true. A source build on riscv64 is a real case — see the README.
+    // else is true. A source build on riscv64 is a real case (docs/install.md, building from source).
     if Arch::CURRENT.is_none() {
         return InstallKind::Unknown;
     }
