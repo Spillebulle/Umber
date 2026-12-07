@@ -335,16 +335,99 @@ pub fn render(
 /// The brand group alone, on the theme's backdrop: the splash with its start-up
 /// furniture taken off.
 ///
-/// This is what `docshot` puts at the head of the README, and the two omissions
+/// This was what `docshot` put at the head of the README, and the two omissions
 /// are the whole reason it is not just [`render`] at a wide aspect. The progress
 /// bar reports work that is not happening in a still picture, and the tagline
 /// carries `CARGO_PKG_VERSION` — a *committed* image saying `v0.0.1` is wrong
 /// from the next release onwards, and nothing would catch it. What is left is
 /// the mark and the wordmark at exactly the geometry [`design`] gives them.
+///
+/// Test-only since the README banner moved to [`readme_banner`]'s fixed
+/// geometry: its one remaining caller is `installart`, the installer-bitmap
+/// regenerator, which is itself a test.
+#[cfg(test)]
 pub fn banner(width: usize, height: usize, scale: f32, palette: &Palette) -> Vec<u32> {
     let mut buf = Buffer::new(width, height);
     buf.fill(palette.backdrop);
     brand(&mut buf, width as f32, height as f32, scale, palette, None);
+    buf.pixels
+}
+
+/// The README banner's fixed geometry, from the house style guide
+/// (`Design-Principles/STYLE-GUIDE.md` §17.4). Every repository in the family
+/// draws its banner at these numbers, so nothing here is derived from the
+/// splash's [`design`]: a name is never scaled to suit its canvas.
+/// `banner.py --check` is what says whether the picture got there.
+pub mod readme {
+    /// Canvas, in pixels. Shown at `width="800"` in the README.
+    pub const WIDTH: usize = 2400;
+    pub const HEIGHT: usize = 500;
+    /// Side of the mark, 1.20 times the cap height.
+    pub const MARK: f32 = 140.0;
+    /// Cap height of the wordmark.
+    pub const CAP: f32 = 117.0;
+    /// From the mark's right edge to the first letter's ink.
+    pub const GAP: f32 = 54.0;
+    /// Tracking per em: -2 px at a 64 px em.
+    pub const TRACKING_EM: f32 = -0.031;
+    /// GitHub's social preview: the dark banner scaled to this width, centred
+    /// on a ground of this size.
+    pub const SOCIAL: (usize, usize) = (1280, 640);
+}
+
+/// The README banner at the house geometry ([`readme`]): the mark and the
+/// wordmark on one line, both centred on the canvas's middle line (the mark's
+/// box against the cap band), the group centred on its ink.
+pub fn readme_banner(palette: &Palette) -> Vec<u32> {
+    let (w, h) = (readme::WIDTH, readme::HEIGHT);
+    let mut buf = Buffer::new(w, h);
+    buf.fill(palette.backdrop);
+
+    // The em that gives the wanted cap height, read off the face itself.
+    let em = Font::new(100.0, design::WORDMARK_WEIGHT, 0.0).map_or(readme::CAP / 0.688, |f| {
+        readme::CAP * 100.0 / f.cap_height()
+    });
+    let Some(font) = Font::new(em, design::WORDMARK_WEIGHT, readme::TRACKING_EM * em) else {
+        return buf.pixels;
+    };
+
+    // The wordmark's ink extent relative to where it is drawn from, so the gap
+    // is measured to the first letter's ink and the group is centred on ink
+    // rather than on the advance box.
+    let (mut ink_l, mut ink_r) = (i32::MAX, i32::MIN);
+    font.draw("UMBER", 0.0, em * 2.0, |px, _, coverage| {
+        // Above the rasteriser's float noise, which leaves faint non-zero
+        // coverage well outside the glyphs; a twentieth is far below visible ink.
+        if coverage > 0.05 {
+            ink_l = ink_l.min(px);
+            ink_r = ink_r.max(px);
+        }
+    });
+    let ink_w = if ink_r >= ink_l {
+        (ink_r - ink_l + 1) as f32
+    } else {
+        font.width("UMBER")
+    };
+    let ink_l = if ink_r >= ink_l { ink_l as f32 } else { 0.0 };
+
+    let group_w = readme::MARK + readme::GAP + ink_w;
+    let left = ((w as f32 - group_w) * 0.5).round();
+    let middle = h as f32 * 0.5;
+    let mark_top = (middle - readme::MARK * 0.5).round();
+    buf.rounded_rect(
+        left,
+        mark_top,
+        left + readme::MARK,
+        mark_top + readme::MARK,
+        readme::MARK * logo::SPLASH_CORNER_RATIO,
+        palette.accent,
+    );
+
+    let baseline = middle + readme::CAP * 0.5;
+    let x = left + readme::MARK + readme::GAP - ink_l;
+    font.draw("UMBER", x, baseline, |px, py, coverage| {
+        buf.blend(px, py, palette.text_strong, coverage);
+    });
     buf.pixels
 }
 
@@ -354,6 +437,11 @@ pub fn banner(width: usize, height: usize, scale: f32, palette: &Palette) -> Vec
 /// has no window to fill — needs the group's size before it can pick one. Kept
 /// beside the drawing rather than duplicated at the call site, so a banner
 /// cannot come to disagree with the splash about how wide "UMBER" is.
+///
+/// Test-only since the README banner moved to [`readme_banner`]'s fixed
+/// geometry: its one remaining caller is `installart`, the installer-bitmap
+/// regenerator, which is itself a test.
+#[cfg(test)]
 pub fn row_extent(scale: f32) -> (f32, f32) {
     let mark = design::MARK * scale;
     let wordmark_px = design::WORDMARK * scale;
@@ -665,6 +753,37 @@ mod tests {
             );
             assert_eq!(px.len(), W * H);
         }
+    }
+
+    /// The README banner holds the house geometry: the mark is 140 px, centred
+    /// on the middle line, the gap to the wordmark's ink is 54 px, and the group
+    /// is centred on its ink. `banner.py --check` is the full measurement; this
+    /// keeps a rebuild from drifting off it unseen.
+    #[test]
+    fn the_readme_banner_holds_the_house_geometry() {
+        let palette = Palette::of(ThemeKind::Graphite);
+        let (w, h) = (readme::WIDTH, readme::HEIGHT);
+        let px = readme_banner(&palette);
+        assert_eq!(px.len(), w * h);
+        let backdrop = pack(palette.backdrop);
+        let inked = |x: usize| (0..h).any(|y| px[y * w + x] != backdrop);
+        let cols: Vec<bool> = (0..w).map(inked).collect();
+        let left = cols.iter().position(|&c| c).expect("nothing drawn");
+        let right = w - 1 - cols.iter().rev().position(|&c| c).unwrap();
+        // The first empty run after the mark is the gap.
+        let gap_start = (left..right).find(|&x| !cols[x]).unwrap();
+        let gap_end = (gap_start..right).find(|&x| cols[x]).unwrap();
+        let mark = (gap_start - left) as f32;
+        let gap = (gap_end - gap_start) as f32;
+        assert!((mark - readme::MARK).abs() <= 2.0, "mark {mark}");
+        assert!((gap - readme::GAP).abs() <= 2.0, "gap {gap}");
+        let margins = (left as i32 - (w - 1 - right) as i32).abs();
+        assert!(margins <= 2, "margins differ by {margins}");
+        let rows: Vec<usize> = (0..h)
+            .filter(|&y| (left..gap_start).any(|x| px[y * w + x] != backdrop))
+            .collect();
+        let mid = (rows[0] + rows[rows.len() - 1]) as f32 * 0.5;
+        assert!((mid - h as f32 * 0.5).abs() <= 1.5, "mark centred at {mid}");
     }
 
     /// The banner is the splash's brand group and nothing else. These three pin

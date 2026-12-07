@@ -77,11 +77,6 @@ const PANEL_SCALE: f32 = 2.0;
 /// megabyte; two doubled the file for resolution nothing would show.
 const SETTINGS_SCALE: f32 = 1.5;
 
-/// The banner is drawn at three device pixels per design point: it is pure
-/// geometry and type with no interface behind it, so the extra resolution costs
-/// a couple of kilobytes and buys a mark whose corner is smooth at any size.
-const BANNER_SCALE: f32 = 3.0;
-
 /// Frames run before the picture is worth keeping, and the ceiling on waiting
 /// for one that settles.
 ///
@@ -205,6 +200,7 @@ pub fn generate(root: &Path) -> Result<(), String> {
     ] {
         written.push(banner(&dir, kind, name)?);
     }
+    written.push(social_preview(&dir)?);
 
     match Stage::new() {
         Some(mut stage) => {
@@ -226,29 +222,96 @@ pub fn generate(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The mark and the wordmark, on the theme's backdrop.
-fn banner(dir: &Path, kind: ThemeKind, name: &str) -> Result<(PathBuf, u64, u32, u32), String> {
-    let (row_w, row_h) = splash::row_extent(BANNER_SCALE);
-    // The field is set from the group's own height rather than chosen, so it
-    // stays in proportion if the design ever changes the mark size or the
-    // wordmark's. Wider than it is tall around the group, because a banner is
-    // read as a strip and a square of margin makes it look like a logotype that
-    // failed to fill its box.
-    let width = (row_w + row_h * 2.0).round().max(1.0) as usize;
-    let height = (row_h * 2.4).round().max(1.0) as usize;
-
-    let packed = splash::banner(width, height, BANNER_SCALE, &Palette::of(kind));
+/// The mark and the wordmark, on the theme's backdrop, at the house banner's
+/// fixed geometry (`splash::readme`, from the style guide's §17.4). The field is
+/// the same 2400 x 500 in every repository of the family, so it is no longer
+/// sized from the splash's own row.
+fn banner_image(kind: ThemeKind) -> Image {
+    let (width, height) = (splash::readme::WIDTH, splash::readme::HEIGHT);
+    let packed = splash::readme_banner(&Palette::of(kind));
     // softbuffer's layout is `0RGB` in a u32; a PNG wants the three bytes.
     let mut rgb = Vec::with_capacity(width * height * 3);
     for p in packed {
         rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
     }
-    let image = Image {
+    Image {
         width: width as u32,
         height: height as u32,
         rgb,
+    }
+}
+
+fn banner(dir: &Path, kind: ThemeKind, name: &str) -> Result<(PathBuf, u64, u32, u32), String> {
+    write_png(&dir.join(name), &banner_image(kind))
+}
+
+/// GitHub's social preview: the dark banner scaled to 1280 wide, centred on a
+/// 1280 x 640 ground of the same backdrop.
+fn social_preview(dir: &Path) -> Result<(PathBuf, u64, u32, u32), String> {
+    let banner = banner_image(ThemeKind::Graphite);
+    let (out_w, out_h) = splash::readme::SOCIAL;
+    let scaled_h = (banner.height as f32 * out_w as f32 / banner.width as f32).round() as usize;
+    let scaled = resample(&banner, out_w, scaled_h);
+
+    let ground = Palette::of(ThemeKind::Graphite).backdrop;
+    let mut rgb = Vec::with_capacity(out_w * out_h * 3);
+    for _ in 0..out_w * out_h {
+        rgb.extend_from_slice(&[ground.r(), ground.g(), ground.b()]);
+    }
+    let top = (out_h - scaled_h) / 2;
+    let row = out_w * 3;
+    rgb[top * row..(top + scaled_h) * row].copy_from_slice(&scaled);
+    let image = Image {
+        width: out_w as u32,
+        height: out_h as u32,
+        rgb,
     };
-    write_png(&dir.join(name), &image)
+    write_png(&dir.join("social-preview.png"), &image)
+}
+
+/// Area-average resample of an RGB image to `w x h`: every output pixel is the
+/// mean of the source area it covers, partial pixels weighted. A downscale by a
+/// non-integer ratio (2400 to 1280) needs that, or thin strokes alias.
+fn resample(src: &Image, w: usize, h: usize) -> Vec<u8> {
+    let (sw, sh) = (src.width as usize, src.height as usize);
+    // Weights of the source cells an output cell spans, along one axis.
+    let spans = |n_out: usize, n_in: usize| -> Vec<Vec<(usize, f32)>> {
+        let k = n_in as f32 / n_out as f32;
+        (0..n_out)
+            .map(|o| {
+                let (a, b) = (o as f32 * k, (o + 1) as f32 * k);
+                let mut cells = Vec::new();
+                let mut i = a.floor() as usize;
+                while (i as f32) < b && i < n_in {
+                    let lo = a.max(i as f32);
+                    let hi = b.min(i as f32 + 1.0);
+                    if hi > lo {
+                        cells.push((i, (hi - lo) / k));
+                    }
+                    i += 1;
+                }
+                cells
+            })
+            .collect()
+    };
+    let xs = spans(w, sw);
+    let ys = spans(h, sh);
+    let mut out = Vec::with_capacity(w * h * 3);
+    for ycells in &ys {
+        for xcells in &xs {
+            let mut acc = [0.0f32; 3];
+            for &(y, wy) in ycells {
+                for &(x, wx) in xcells {
+                    let i = (y * sw + x) * 3;
+                    for c in 0..3 {
+                        acc[c] += src.rgb[i + c] as f32 * wx * wy;
+                    }
+                }
+            }
+            out.extend(acc.iter().map(|v| v.round().clamp(0.0, 255.0) as u8));
+        }
+    }
+    out
 }
 
 /// Everything that needs egui and a device.

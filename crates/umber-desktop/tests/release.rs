@@ -83,7 +83,8 @@ fn this_version_is_the_newest_entry() {
     );
 }
 
-/// Every file the release publishes, as the README has to spell it.
+/// Every file the release publishes, spelt as the README and the release page
+/// spell them.
 ///
 /// **This is the third statement of these names and the other two are named
 /// here**, because a download link that 404s is a worse first impression than
@@ -123,7 +124,28 @@ fn readme() -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
 }
 
-/// The README links to each file of *this* version's release.
+/// The files the README's download table links, one per system and
+/// architecture. The house README shape (Design-Principles STYLE-GUIDE §17.1)
+/// keeps the extra shapes of the same build, the `.msi`, the `.zip`, the bare
+/// `.tar.gz` and the Flatpak bundle, on the release page rather than in the
+/// table, so they are in [`ASSETS`] (which the link check below still reads)
+/// and not here.
+const README_ASSETS: &[&str] = &[
+    "umber-setup-{v}-x64.exe",
+    "umber-setup-{v}-arm64.exe",
+    "umber-{v}-universal-apple-darwin.tar.gz",
+    "umber_{v}_amd64.deb",
+    "umber_{v}_arm64.deb",
+    "umber-{v}-1.x86_64.rpm",
+    "umber-{v}-1.aarch64.rpm",
+    "umber-bin-{v}-1-x86_64.pkg.tar.zst",
+    "umber-{v}-android-arm64.apk",
+    "Umber-{v}-x86_64.AppImage",
+    "Umber-{v}-aarch64.AppImage",
+];
+
+/// The README links to each file of *this* version's release that its table
+/// carries.
 ///
 /// A per-file download link cannot be written once and left alone: GitHub's
 /// permanent `releases/latest/download/<name>` form needs the filename to be
@@ -137,15 +159,19 @@ fn readme() -> String {
 fn the_readme_links_to_every_file_of_this_release() {
     let version = env!("CARGO_PKG_VERSION");
     let text = readme();
-    // The sentence above the table says which release it is, and is checked
+    // The line above the table says which release it is, and is checked
     // with the links rather than left to be noticed: a table of 0.0.6 files
     // under the words "Umber 0.0.5" is the kind of wrong that gets believed.
     assert!(
-        text.contains(&format!("**Umber {version}.**")),
-        "README.md's Installing section does not say `**Umber {version}.**`, so \
+        text.contains(&format!("**Umber {version}**")),
+        "README.md's Download section does not say `**Umber {version}**`, so \
          it names a different release from the one it links to"
     );
-    for asset in ASSETS {
+    for asset in README_ASSETS {
+        assert!(
+            ASSETS.contains(asset),
+            "README_ASSETS names {asset}, which ASSETS does not"
+        );
         let name = asset.replace("{v}", version);
         let link =
             format!("https://github.com/Spillebulle/umber/releases/download/v{version}/{name}");
