@@ -25,8 +25,9 @@
 
 ## Install
 
-| System | After downloading |
+| System | Install |
 |---|---|
+| Windows, Linux, with [Brokey](https://github.com/Spillebulle/Brokey) | Search for Umber and choose Install |
 | Ubuntu, Debian, Mint | `sudo apt install ./umber_0.1.15_amd64.deb` |
 | Fedora, openSUSE | `sudo dnf install ./umber-0.1.15-1.x86_64.rpm` |
 | Arch, CachyOS | `sudo pacman -U ./umber-bin-0.1.15-1-x86_64.pkg.tar.zst` |
